@@ -1,0 +1,329 @@
+import DeviceFleetCore
+import Foundation
+
+public struct SocketAgentCommandExecutor: AgentCommandExecuting {
+    public let client: FleetSocketClient
+
+    public init(socketPath: String? = nil) {
+        let path = socketPath.map { URL(fileURLWithPath: $0).standardizedFileURL } ?? FleetSocketPath.defaultURL()
+        self.client = FleetSocketClient(path: path)
+    }
+
+    public init(client: FleetSocketClient) {
+        self.client = client
+    }
+
+    public func execute(_ command: AgentCommand) async -> AgentCommandResult {
+        do {
+            if case let .acquire(target, owner, ttl) = command {
+                return try await acquire(target: try parseTarget(target), owner: owner, ttl: ttl)
+            }
+            if case .action(let action) = command {
+                return try await execute(action)
+            }
+            let request = try wireRequest(for: command)
+            return responseResult(try await client.send(request))
+        } catch let error as AgentMappingError {
+            return .failure(code: error.code, message: error.message)
+        } catch let error as DeviceFleetError {
+            return .failure(code: "invalid_request", message: error.localizedDescription)
+        } catch {
+            return .failure(
+                code: "coordinator_unavailable",
+                message:
+                    "Could not reach Fleet at \(client.path.path): \(error.localizedDescription). Open the Fleet app and try again."
+            )
+        }
+    }
+
+    private func wireRequest(for command: AgentCommand) throws -> FleetWireRequest {
+        switch command {
+        case .list: return .listDevices
+        case let .rename(deviceID, name):
+            return .updateAlias(deviceID: DeviceID(rawValue: deviceID), alias: name)
+        case let .resetName(deviceID):
+            return .resetAlias(deviceID: DeviceID(rawValue: deviceID))
+        case .acquire: throw AgentMappingError(code: "internal_error", message: "Acquire must use the lease path")
+        case .heartbeat(let sessionID, let owner, let ttl):
+            return .heartbeat(sessionID: sessionID, owner: owner, ttl: ttl)
+        case .release(let sessionID, let owner):
+            return .release(sessionID: sessionID, owner: owner)
+        case .jobStatus(let jobID): return .jobStatus(jobID)
+        case .cancel(let jobID): return .cancelJob(jobID)
+        case .action:
+            throw AgentMappingError(code: "internal_error", message: "Actions must use the job submission path")
+        }
+    }
+
+    private func execute(_ request: AgentActionRequest) async throws -> AgentCommandResult {
+        let target = try parseTarget(request.target)
+        let prepared = try await targetAndLeaseReferences(for: request, target: target)
+        let jobRequest = FleetJobRequest(
+            target: prepared.target,
+            command: try deviceCommand(request.action),
+            owner: request.owner,
+            leases: prepared.leases
+        )
+        return responseResult(try await client.send(.submitJob(jobRequest)))
+    }
+
+    private func targetAndLeaseReferences(
+        for request: AgentActionRequest,
+        target: FleetTarget
+    ) async throws -> (target: FleetTarget, leases: [LeaseReference]) {
+        guard request.sessionID == nil || request.leaseSessionIDs.isEmpty else {
+            throw AgentMappingError(code: "ambiguous_lease_mapping", message: "Use either session or leases, not both")
+        }
+        if let sessionID = request.sessionID {
+            guard case .devices(let ids) = target, ids.count == 1, let deviceID = ids.first else {
+                throw AgentMappingError(
+                    code: "session_target_mismatch",
+                    message:
+                        "A session can be used only with its single device ID. Use a complete lease map for multiple devices, or omit leases for one-shot jobs."
+                )
+            }
+            return (target, [LeaseReference(deviceID: deviceID, sessionID: sessionID)])
+        }
+        guard !request.leaseSessionIDs.isEmpty else { return (target, []) }
+
+        var normalized: [DeviceID: UUID] = [:]
+        for (rawDeviceID, sessionID) in request.leaseSessionIDs {
+            let deviceID = DeviceID(rawValue: rawDeviceID.trimmingCharacters(in: .whitespacesAndNewlines))
+            guard !deviceID.rawValue.isEmpty else {
+                throw AgentMappingError(
+                    code: "invalid_lease_mapping", message: "Lease maps cannot contain an empty device ID")
+            }
+            guard normalized[deviceID] == nil else {
+                throw AgentMappingError(
+                    code: "duplicate_lease_mapping",
+                    message: "Lease map contains more than one session for \(deviceID.rawValue)")
+            }
+            normalized[deviceID] = sessionID
+        }
+
+        let targetIDs = try await resolvedDeviceIDs(for: target)
+        let targetSet = Set(targetIDs)
+        let mappedSet = Set(normalized.keys)
+        let missing = targetSet.subtracting(mappedSet).sorted()
+        let outsideTarget = mappedSet.subtracting(targetSet).sorted()
+        guard missing.isEmpty, outsideTarget.isEmpty else {
+            let missingMessage = missing.isEmpty ? nil : "missing \(missing.map(\.rawValue).joined(separator: ", "))"
+            let outsideMessage =
+                outsideTarget.isEmpty
+                ? nil : "outside target \(outsideTarget.map(\.rawValue).joined(separator: ", "))"
+            let code: String
+            if missing.isEmpty {
+                code = "lease_mapping_outside_target"
+            } else if outsideTarget.isEmpty {
+                code = "missing_lease_mapping"
+            } else {
+                code = "lease_mapping_mismatch"
+            }
+            throw AgentMappingError(
+                code: code,
+                message:
+                    "Lease map does not match the resolved target: \([missingMessage, outsideMessage].compactMap { $0 }.joined(separator: "; "))"
+            )
+        }
+        let leases = targetIDs.compactMap { deviceID in
+            normalized[deviceID].map { LeaseReference(deviceID: deviceID, sessionID: $0) }
+        }
+        return (.devices(targetIDs), leases)
+    }
+
+    private func acquire(target: FleetTarget, owner: String, ttl: Double) async throws -> AgentCommandResult {
+        let deviceIDs = try await resolvedDeviceIDs(for: target)
+        guard !deviceIDs.isEmpty else {
+            return .failure(code: "no_target_devices", message: "No enrolled devices match that target")
+        }
+
+        var leases: [DeviceLease] = []
+        var errors: [[String: JSONValue]] = []
+        for deviceID in deviceIDs {
+            let response: FleetWireResponse
+            do {
+                response = try await client.send(.acquire(deviceID: deviceID, owner: owner, ttl: ttl))
+            } catch {
+                errors.append([
+                    "device_id": .string(deviceID.rawValue),
+                    "code": .string("coordinator_unavailable"),
+                    "message": .string(error.localizedDescription),
+                ])
+                continue
+            }
+            switch response {
+            case .lease(let lease): leases.append(lease)
+            case .error(let error):
+                errors.append([
+                    "device_id": .string(deviceID.rawValue),
+                    "code": .string(error.code),
+                    "message": .string(error.message),
+                ])
+            default:
+                errors.append([
+                    "device_id": .string(deviceID.rawValue),
+                    "code": .string("unexpected_response"),
+                    "message": .string("The coordinator returned an unexpected response"),
+                ])
+            }
+        }
+
+        let payload: JSONValue = .object([
+            "leases": try JSONValue.encoded(leases),
+            "errors": .array(errors.map(JSONValue.object)),
+        ])
+        let summary =
+            errors.isEmpty
+            ? "Reserved \(leases.count) device\(leases.count == 1 ? "" : "s")"
+            : "Reserved \(leases.count) device\(leases.count == 1 ? "" : "s"); \(errors.count) could not be reserved. Successful reservations remain active until released or their TTL expires."
+        return AgentCommandResult(
+            payload: payload, summary: summary, isError: !errors.isEmpty,
+            errorCode: errors.isEmpty ? nil : "partial_lease_conflict")
+    }
+
+    private func resolvedDeviceIDs(for target: FleetTarget) async throws -> [DeviceID] {
+        switch target {
+        case .devices(let ids):
+            return ids
+        case .group(let group):
+            switch try await client.send(.listDevices) {
+            case .devices(let devices):
+                return devices.filter { device in
+                    guard device.isEnrolled else { return false }
+                    switch group {
+                    case .allPhones: return device.formFactor == .phone
+                    case .allAppleDevices: return device.platform == .apple
+                    case .allAndroidDevices: return device.platform == .android
+                    case .allDevices: return true
+                    }
+                }.map(\.id).sorted()
+            case .error(let error):
+                throw AgentMappingError(code: error.code, message: error.message)
+            default:
+                throw AgentMappingError(
+                    code: "unexpected_response",
+                    message: "The coordinator returned an unexpected response while resolving the target")
+            }
+        }
+    }
+
+    private func parseTarget(_ rawValue: String) throws -> FleetTarget {
+        switch rawValue.lowercased() {
+        case "all", "all-devices": return .group(.allDevices)
+        case "all-phones": return .group(.allPhones)
+        case "all-apple": return .group(.allAppleDevices)
+        case "all-android": return .group(.allAndroidDevices)
+        default:
+            let ids = rawValue.split(separator: ",").map { value in
+                DeviceID(rawValue: value.trimmingCharacters(in: .whitespacesAndNewlines))
+            }.filter { !$0.rawValue.isEmpty }
+            guard !ids.isEmpty else {
+                throw AgentMappingError(code: "invalid_target", message: "A device ID or group is required")
+            }
+            return .devices(Array(Set(ids)).sorted())
+        }
+    }
+
+    private func deviceCommand(_ action: AgentAction) throws -> DeviceCommand {
+        switch action {
+        case .openURL(let value):
+            return .openURL(value)
+        case .install(let path, let applicationID):
+            let expandedPath = NSString(string: path).expandingTildeInPath
+            let platform: DevicePlatform
+            switch URL(fileURLWithPath: expandedPath).pathExtension.lowercased() {
+            case "app": platform = .apple
+            case "apk": platform = .android
+            default:
+                throw AgentMappingError(
+                    code: "invalid_artifact", message: "Install requires an Apple device .app or Android .apk artifact")
+            }
+            return .installApp(
+                AppArtifact(platform: platform, path: expandedPath, applicationIdentifier: applicationID))
+        case .launch(let applicationID): return .launchApp(applicationIdentifier: applicationID)
+        case .inspect: return .inspectUI
+        case .screenshot(let outputPath):
+            let path =
+                outputPath.map { value in
+                    let expanded = NSString(string: value).expandingTildeInPath
+                    return value.hasSuffix("/") && !expanded.hasSuffix("/") ? expanded + "/" : expanded
+                }
+                ?? FileManager.default.temporaryDirectory.appendingPathComponent(
+                    "device-fleet-\(UUID().uuidString).png"
+                ).path
+            return .screenshot(destinationPath: path)
+        case .tap(let x, let y): return .tap(ScreenPoint(x: x, y: y))
+        case .type(let text): return .typeText(text)
+        case .scroll(let direction, let amount):
+            guard let coreDirection = DeviceFleetCore.ScrollDirection(rawValue: direction.rawValue) else {
+                throw AgentMappingError(code: "invalid_direction", message: "Unknown scroll direction")
+            }
+            return .scroll(direction: coreDirection, distance: amount)
+        case .lock: return .lock
+        case .unlock: return .unlock
+        case .restart: return .restart
+        case .readPreferences: return .readPreferences
+        case .setVolume(let percent): return .setVolume(percent: percent)
+        case .setBrightness(let percent): return .setBrightness(percent: percent)
+        case .adjustVolume(let direction): return .adjustVolume(direction)
+        case .adjustBrightness(let direction): return .adjustBrightness(direction)
+        case .setAppearance(let appearance): return .setAppearance(appearance)
+        case .adjustTextSize(let direction): return .adjustTextSize(direction)
+        case .setTextScale(let scale): return .setTextScale(scale)
+        case .setAndroidNightMode(let mode): return .setAndroidNightMode(mode)
+        case .shutdown: return .shutdown
+        }
+    }
+
+    private func responseResult(_ response: FleetWireResponse) -> AgentCommandResult {
+        do {
+            switch response {
+            case .devices(let devices):
+                return AgentCommandResult(
+                    payload: .object(["devices": try JSONValue.encoded(devices)]),
+                    summary: deviceSummary(devices)
+                )
+            case .device(let device):
+                return AgentCommandResult(
+                    payload: .object(["device": try JSONValue.encoded(device)]), summary: "Updated \(device.name)")
+            case .lease(let lease):
+                return AgentCommandResult(
+                    payload: .object(["lease": try JSONValue.encoded(lease)]),
+                    summary: "Reserved \(lease.deviceID.rawValue) as \(lease.owner); session \(lease.id.uuidString)"
+                )
+            case .job(let job):
+                let successes = job.results.filter { $0.status == .succeeded }.count
+                let failures = job.results.filter { $0.status == .failed }.count
+                return AgentCommandResult(
+                    payload: .object(["job": try JSONValue.encoded(job)]),
+                    summary:
+                        "Job \(job.id.uuidString): \(job.status.rawValue), \(successes) succeeded, \(failures) failed"
+                )
+            case .accepted:
+                return AgentCommandResult(payload: .object(["accepted": .bool(true)]), summary: "Accepted")
+            case .error(let error):
+                return .failure(code: error.code, message: error.message)
+            }
+        } catch {
+            return .failure(
+                code: "encoding_error",
+                message: "Could not encode the coordinator response: \(error.localizedDescription)")
+        }
+    }
+
+    private func deviceSummary(_ devices: [FleetDevice]) -> String {
+        guard !devices.isEmpty else { return "No devices are known. Open Fleet and refresh discovery." }
+        let lines = devices.map { device in
+            let connection = device.connections.map(\.rawValue).sorted().joined(separator: "+")
+            let detail = device.statusDetail.map { " — \($0)" } ?? ""
+            return
+                "\(device.readiness.rawValue.uppercased())  \(device.name) (\(device.id.rawValue)) — \(connection.isEmpty ? "offline" : connection)\(detail)"
+        }
+        return (["\(devices.count) device\(devices.count == 1 ? "" : "s")"] + lines).joined(separator: "\n")
+    }
+}
+
+private struct AgentMappingError: Error {
+    var code: String
+    var message: String
+}
