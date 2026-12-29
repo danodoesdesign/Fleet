@@ -1,5 +1,6 @@
 import Foundation
 import Testing
+import os
 
 @testable import DeviceFleetCore
 
@@ -273,6 +274,77 @@ private let lockedRecord = """
     #expect(try await coordinator.snapshotDevices().first?.isEnrolled == false)
     #expect(try await coordinator.continueSetup(deviceID: phone.id).canOpenAndCapture)
     #expect(try await coordinator.snapshotDevices().first?.isEnrolled == true)
+}
+
+/// What adb says about one plugged-in phone, using the real discovery and state check.
+private enum FakeADB {
+    case pluggedIn
+    case unplugged
+    case broken
+
+    func answer(_ command: CommandInvocation) -> (Int32, String) {
+        let arguments = command.arguments.joined(separator: " ")
+        if self == .broken { return (1, "") }
+        if arguments == "devices -l" {
+            let line = "SAMPLE0001 device usb:1-2 product:redfin model:Pixel_5 device:redfin transport_id:5\n"
+            return (0, "List of devices attached\n" + (self == .pluggedIn ? line : ""))
+        }
+        guard self == .pluggedIn else { return (1, "") }
+        if arguments.hasSuffix("getprop") {
+            return (0, "[ro.serialno]: [SAMPLE0001]\n[ro.product.model]: [Pixel 5]\n")
+        }
+        return (0, "  level: 80\n")
+    }
+}
+
+private struct ChecklistChange {
+    let before: DeviceSetupChecklist
+    let after: DeviceSetupChecklist
+    let pixel: FleetDevice
+}
+
+/// The checklist before and after adb's answer changes from "plugged in".
+private func checklistChange(whenADBBecomes later: FakeADB) async throws -> ChecklistChange {
+    let root = scratch()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let adb = OSAllocatedUnfairLock(initialState: FakeADB.pluggedIn)
+    let runner = ScriptedRunner { command in
+        let state = adb.withLock { $0 }
+        return state.answer(command)
+    }
+    let adbURL = URL(fileURLWithPath: "/adb")
+    let coordinator = DeviceFleetCoordinator(
+        inventory: DeviceInventoryStore(fileURL: root.appendingPathComponent("inventory.json")),
+        discovery: CompositeDeviceDiscovery(sources: [
+            ChangingSource(.apple, [device()]), AndroidDeviceDiscovery(runner: runner, adbURL: adbURL),
+        ]), adapters: [],
+        services: DeviceFleetServices(stateProbe: AndroidDeviceStateProbe(runner: runner, adbURL: adbURL)))
+    let pixel = try #require(try await coordinator.discover().first { $0.platform == .android })
+    _ = try await coordinator.enroll(deviceID: pixel.id)
+    let before = try await coordinator.setupChecklist(deviceID: pixel.id)
+    adb.withLock { $0 = later }
+    let after = try await coordinator.setupChecklist(deviceID: pixel.id)
+    let devices = try await coordinator.snapshotDevices()
+    #expect(devices.first { $0.platform == .apple }?.isReachable == true)
+    return ChecklistChange(
+        before: before, after: after, pixel: try #require(devices.first { $0.id == pixel.id }))
+}
+
+@Test func unpluggingTheOnlyAndroidPhoneTakesItAwayInTheChecklist() async throws {
+    let change = try await checklistChange(whenADBBecomes: .unplugged)
+    #expect(change.before.canOpenAndCapture)
+    #expect(!change.after.canOpenAndCapture)
+    #expect(change.after.steps.first { $0.state == .current }?.id == .reachable)
+    #expect(!change.pixel.isReachable)
+    #expect(change.pixel.setupStage == .away)
+    #expect(change.pixel.isEnrolled)
+}
+
+@Test func aSearchThatFailsDoesNotTakeThePhoneAway() async throws {
+    let change = try await checklistChange(whenADBBecomes: .broken)
+    #expect(change.before.canOpenAndCapture)
+    #expect(change.after.canOpenAndCapture)
+    #expect(change.pixel.isReachable)
 }
 
 // MARK: Apps and actions

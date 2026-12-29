@@ -456,6 +456,56 @@ private func runningJob(id: UUID, status: FleetJobStatus, waitingOn: DevicePromp
     #expect(unclear.summary.contains("google-pixel-3a") && unclear.summary.contains("google-pixel-5"))
 }
 
+private actor LockableProbe: DeviceStateProbing {
+    private var isLocked = true
+    func unlock() { isLocked = false }
+    func probe(_ device: FleetDevice) async -> DeviceLiveState? { DeviceLiveState(isHere: true, isLocked: isLocked) }
+}
+
+@Test(arguments: ["MCP", "CLI"])
+func checkingSetupAddsTheDeviceOnceItsOwnStepsAreDone(client: String) async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    var phone = enrolledPhone(id: "apple:new-phone", platform: .apple, name: "New phone")
+    phone.isEnrolled = false
+    phone.isAutomationReady = false
+    let inventory = DeviceInventoryStore(fileURL: root.appendingPathComponent("inventory.json"))
+    _ = try await inventory.update(phone)
+    let probe = LockableProbe()
+    let coordinator = DeviceFleetCoordinator(
+        inventory: inventory, discovery: URLFixtureDiscovery(), adapters: [],
+        services: DeviceFleetServices(stateProbe: probe))
+    let (server, executor) = try startedServer { await coordinator.handle($0) }
+
+    func checklist() async throws -> [String: JSONValue] {
+        let result: JSONValue?
+        if client == "MCP" {
+            let line =
+                #"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"setup_checklist","arguments":{"device":"new-phone"}}}"#
+            let response = try decodedObject(try #require(await MCPServer(executor: executor).process(line: line)))
+            result = response["result"]?.objectValue?["structuredContent"]
+        } else {
+            let output = await CLIApplication.run(
+                arguments: ["--json", "checklist", "--device", "new-phone"], executor: executor)
+            result = try decodedObject(output.standardOutput)["result"]
+        }
+        return try #require(result?.objectValue?["checklist"]?.objectValue)
+    }
+
+    let locked = try await checklist()
+    #expect(locked["title"] == .string("Unlock New phone"))
+    #expect(try await coordinator.snapshotDevices().first?.isEnrolled == false)
+
+    await probe.unlock()
+    let unlocked = try await checklist()
+    #expect(unlocked["title"] == .string("New phone is ready to open things"))
+    #expect(unlocked["canOpenAndCapture"] == .bool(true))
+    #expect(try await coordinator.snapshotDevices().first?.isEnrolled == true)
+
+    await coordinator.shutdown()
+    server.stop()
+    try? FileManager.default.removeItem(at: root)
+}
+
 @Test func waitingReturnsWhenTheJobEndsOrThePhoneKeepsAsking() async throws {
     let id = UUID()
     let polls = WireRecorder { _ in .job(runningJob(id: id, status: .running)) }
