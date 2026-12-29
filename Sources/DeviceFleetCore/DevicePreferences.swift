@@ -33,6 +33,8 @@ public enum DevicePreferenceAvailability: String, Codable, Sendable {
 /// A fresh device read, never inferred from a requested setting or persisted as current state.
 public struct DevicePreferences: Codable, Equatable, Sendable {
     public var appearance: DeviceAppearance?
+    /// An iPhone or iPad set to Automatic says so instead of light or dark.
+    public var isAppearanceAutomatic: Bool?
     public var androidNightMode: AndroidNightMode?
     public var appearanceDetail: String?
     public var textScale: Double?
@@ -50,6 +52,7 @@ public struct DevicePreferences: Codable, Equatable, Sendable {
 
     public init(
         appearance: DeviceAppearance? = nil,
+        isAppearanceAutomatic: Bool? = nil,
         androidNightMode: AndroidNightMode? = nil,
         appearanceDetail: String? = nil,
         textScale: Double? = nil,
@@ -66,6 +69,7 @@ public struct DevicePreferences: Codable, Equatable, Sendable {
         canSetBrightness: Bool = false
     ) {
         self.appearance = appearance
+        self.isAppearanceAutomatic = isAppearanceAutomatic
         self.androidNightMode = androidNightMode
         self.appearanceDetail = appearanceDetail
         self.textScale = textScale
@@ -83,7 +87,7 @@ public struct DevicePreferences: Codable, Equatable, Sendable {
     }
 
     private enum CodingKeys: String, CodingKey {
-        case appearance, androidNightMode, appearanceDetail, textScale, textSizeDetail
+        case appearance, isAppearanceAutomatic, androidNightMode, appearanceDetail, textScale, textSizeDetail
         case canSetAppearance, canSetTextSize, appearanceAvailability, textSizeAvailability
         case volumePercent, brightnessPercent, volumeDetail, brightnessDetail, canSetVolume, canSetBrightness
     }
@@ -92,6 +96,7 @@ public struct DevicePreferences: Codable, Equatable, Sendable {
         let values = try decoder.container(keyedBy: CodingKeys.self)
         self.init(
             appearance: try values.decodeIfPresent(DeviceAppearance.self, forKey: .appearance),
+            isAppearanceAutomatic: try values.decodeIfPresent(Bool.self, forKey: .isAppearanceAutomatic),
             androidNightMode: try values.decodeIfPresent(AndroidNightMode.self, forKey: .androidNightMode),
             appearanceDetail: try values.decodeIfPresent(String.self, forKey: .appearanceDetail),
             textScale: try values.decodeIfPresent(Double.self, forKey: .textScale),
@@ -168,16 +173,24 @@ extension AppiumClient {
         let value = try await requestValue(
             method: "POST", url: root.appendingPathComponent("execute/sync"),
             body: ["script": "mobile: getAppearance", "args": []])
-        let style = (value as? [String: Any])?["style"] as? String
+        return Self.applePreferences(style: (value as? [String: Any])?["style"] as? String)
+    }
+
+    static func applePreferences(style: String?) -> DevicePreferences {
+        let isAutomatic = style == "automatic"
         let appearance = style.flatMap(DeviceAppearance.init(rawValue:))
         return DevicePreferences(
             appearance: appearance,
-            appearanceDetail: appearance == nil ? "This device could not report its appearance" : nil,
+            isAppearanceAutomatic: isAutomatic ? true : nil,
+            appearanceDetail: isAutomatic
+                ? "Set to Automatic. Choosing light or dark turns that off; turn it back on in Settings → Appearance."
+                : (appearance == nil ? "This device could not report its appearance" : nil),
             textSizeDetail:
                 "Change text size on this iPhone or iPad in Settings → Accessibility → Display & Text Size → Larger Text.",
-            canSetAppearance: appearance != nil,
+            canSetAppearance: appearance != nil || isAutomatic,
             canSetTextSize: false,
-            appearanceAvailability: style == "unsupported" ? .unsupported : (appearance == nil ? .unknown : .available),
+            appearanceAvailability: style == "unsupported"
+                ? .unsupported : (appearance == nil && !isAutomatic ? .unknown : .available),
             textSizeAvailability: .unsupported,
             volumeDetail: "Absolute volume is not available for this iPhone or iPad",
             brightnessDetail: "Absolute brightness is not available for this iPhone or iPad")

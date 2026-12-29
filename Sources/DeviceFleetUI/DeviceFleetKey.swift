@@ -19,6 +19,9 @@ public enum DeviceFleetKey: String, DefaultsKey {
     case deviceIconOverrides
     /// Stable identities hidden from the main fleet until re-enrolled.
     case removedDeviceIDs
+    /// What `removedDeviceIDs` held before hidden devices were brought back.
+    /// Its presence also records that this has been done, so it happens once.
+    case removedDeviceIDsBeforeReturn
 }
 
 extension DeviceSetupType {

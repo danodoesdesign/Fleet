@@ -154,6 +154,25 @@ public struct MCPServer: Sendable {
         case "release":
             return .release(sessionID: try arguments.uuid("session"), owner: try arguments.string("owner"))
         case "job_status": return .jobStatus(jobID: try arguments.uuid("job_id"))
+        case "wait_for_job":
+            return .waitForJob(
+                jobID: try arguments.uuid("job_id"),
+                timeoutSeconds: min(try arguments.positiveNumber("timeout_seconds", default: 45), 600))
+        case "setup_checklist": return .checklist(device: try arguments.string("device"))
+        case "list_apps":
+            return .apps(device: try arguments.string("device"), search: try arguments.optionalString("search"))
+        case "list_actions": return .actions(device: try arguments.optionalString("device"))
+        case "add_action":
+            return .addAction(
+                device: try arguments.string("device"), applicationID: try arguments.string("app_id"),
+                name: try arguments.optionalString("name"))
+        case "remove_action":
+            return .removeAction(
+                action: try arguments.string("action"), device: try arguments.optionalString("device"))
+        case "run_action":
+            return .runAction(
+                action: try arguments.string("action"), device: try arguments.optionalString("device"),
+                owner: try arguments.string("owner"), sessionID: try arguments.optionalUUID("session"))
         case "cancel_job", "cancel": return .cancel(jobID: try arguments.uuid("job_id"))
         default:
             return .action(try makeAction(tool: name, arguments: arguments))
@@ -358,7 +377,9 @@ extension MCPServer {
     fileprivate static let tools: [MCPTool] = {
         let target = JSONValue.object([
             "type": .string("string"),
-            "description": .string("Stable device ID or all-devices, all-phones, all-apple, or all-android"),
+            "description": .string(
+                "Short device name such as duo, stable device ID, or all-devices, all-phones, all-apple, or all-android"
+            ),
         ])
         let owner = JSONValue.object([
             "type": .string("string"), "description": .string("Agent or user owning the lease"),
@@ -403,10 +424,54 @@ extension MCPServer {
             "type": .string("string"), "description": .string("Bundle or package identifier"),
         ])
         let number = JSONValue.object(["type": .string("number")])
+        let device = JSONValue.object([
+            "type": .string("string"),
+            "description": .string("Short name such as duo, when only one device matches, or a stable device ID"),
+        ])
+        let savedAction = JSONValue.object([
+            "type": .string("string"), "description": .string("Saved action ID, or the name of the app it opens"),
+        ])
         return [
             MCPTool(
-                name: "list_devices", description: "List known devices and their readiness", properties: [:],
+                name: "list_devices",
+                description:
+                    "List every known device with its short name, readiness, battery level when known, and anything it is asking a person",
+                properties: [:],
                 required: []),
+            MCPTool(
+                name: "setup_checklist",
+                description:
+                    "Check what a device needs next, one step at a time. Opening apps, links and screenshots is reported separately from full control. Adds the device to Fleet once everything else is ready",
+                properties: ["device": device], required: ["device"]),
+            MCPTool(
+                name: "list_apps",
+                description: "List the apps that can be opened on a device, own builds first",
+                properties: ["device": device, "search": .object(["type": .string("string")])], required: ["device"]),
+            MCPTool(
+                name: "list_actions", description: "List saved one-click actions, for one device or all of them",
+                properties: ["device": device], required: []),
+            MCPTool(
+                name: "add_action", description: "Save a one-click action that opens an app on a device",
+                properties: ["device": device, "app_id": appID, "name": .object(["type": .string("string")])],
+                required: ["device", "app_id"]),
+            MCPTool(
+                name: "remove_action", description: "Remove a saved one-click action",
+                properties: ["action": savedAction, "device": device], required: ["action"]),
+            MCPTool(
+                name: "run_action", description: "Run a saved one-click action. Returns a job",
+                properties: ["action": savedAction, "device": device, "owner": owner, "session": session],
+                required: ["action", "owner"]),
+            MCPTool(
+                name: "wait_for_job",
+                description:
+                    "Wait until a job finishes. Returns early if a device keeps asking a person for something, and says what. A timeout leaves the job running, so call it again",
+                properties: [
+                    "job_id": .object(["type": .string("string"), "format": .string("uuid")]),
+                    "timeout_seconds": .object([
+                        "type": .string("number"), "minimum": .integer(1), "maximum": .integer(600),
+                        "default": .integer(45),
+                    ]),
+                ], required: ["job_id"]),
             MCPTool(
                 name: "acquire",
                 description: "Acquire an exclusive device lease",
@@ -534,7 +599,7 @@ extension MCPServer {
             ),
             action(
                 "scroll",
-                "Scroll the current screen",
+                "Scroll the current screen. The direction is the way the finger moves, so up shows what is further down.",
                 properties: [
                     "direction": .object([
                         "type": .string("string"),

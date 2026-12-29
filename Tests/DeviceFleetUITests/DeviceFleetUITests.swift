@@ -210,13 +210,15 @@ import Testing
 }
 
 @MainActor
-@Test func plainClickDeselectsLastDeviceAndRefreshDoesNotRestoreActionTargets() async {
+@Test func clickingAPickedDeviceKeepsItPickedAndCommandClickLetsGo() async {
     let phone = fixtureDevice(name: "Phone")
     let fake = FakeFleetCoordinator(devices: [phone])
     let model = testModel(coordinator: fake, initialDevices: [phone])
     model.chooseDevice(phone.id)
 
     model.chooseDevice(phone.id, mode: .click)
+    #expect(model.selectedDeviceIDs == [phone.id])
+    model.chooseDevice(phone.id, mode: .toggle)
     await model.refreshNow()
     model.urlText = "example.com"
     await model.performURLAction()
@@ -231,7 +233,7 @@ import Testing
 }
 
 @MainActor
-@Test func plainClickRemovesSelectedDeviceAndPreservesModifierSelection() {
+@Test func plainClickPicksOnlyThatDeviceAndPreservesModifierSelection() {
     let alpha = fixtureDevice(name: "Alpha")
     let bravo = fixtureDevice(name: "Bravo")
     let charlie = fixtureDevice(name: "Charlie")
@@ -241,7 +243,7 @@ import Testing
     model.chooseDevice(bravo.id, mode: .toggle)
 
     model.chooseDevice(alpha.id, mode: .click)
-    #expect(model.selectedDeviceIDs == [bravo.id])
+    #expect(model.selectedDeviceIDs == [alpha.id])
     model.chooseDevice(charlie.id, mode: .click)
     #expect(model.selectedDeviceIDs == [charlie.id])
     model.chooseDevice(alpha.id, mode: .range)
@@ -803,7 +805,7 @@ import Testing
     let fake = FakeFleetCoordinator(devices: fixtures)
     let model = testModel(coordinator: fake, initialDevices: fixtures)
 
-    #expect(model.statusText == "3 ready · 0 connected")
+    #expect(model.statusText == "3 here")
 }
 
 @MainActor
@@ -816,7 +818,7 @@ func reservedLeaseCannotPresentAnAutomationUnreadyDeviceAsReady(readiness: Devic
     let model = testModel(coordinator: fake, initialDevices: [device])
 
     #expect(device.conciseStatus == "Connected")
-    #expect(model.statusText == "0 ready · 1 connected")
+    #expect(model.statusText == "1 here")
     #expect(
         device.accessibilitySummary(
             isSelected: true,
@@ -1075,7 +1077,7 @@ func reservedLeaseCannotPresentAnAutomationUnreadyDeviceAsReady(readiness: Devic
 }
 
 @MainActor
-@Test func androidConnectionFailureShowsPairingGuidanceAndKeepsRawDiagnostics() async {
+@Test func androidConnectionFailureShowsPairingGuidanceAndKeepsTheExactError() async {
     let device = fixtureDevice(
         name: "Available Android",
         platform: .android,
@@ -1105,8 +1107,8 @@ func reservedLeaseCannotPresentAnAutomationUnreadyDeviceAsReady(readiness: Devic
     )
     #expect(model.errorMessage?.contains("HTTP") == false)
     #expect(model.errorMessage?.contains("stacktrace") == false)
-    #expect(model.diagnosticsReport?.contains("Code: transport_error") == true)
-    #expect(model.diagnosticsReport?.contains(rawFailure) == true)
+    #expect(model.exactErrorWords?.contains("Code: transport_error") == true)
+    #expect(model.exactErrorWords?.contains(rawFailure) == true)
 }
 
 @MainActor
@@ -1207,7 +1209,7 @@ func reservedLeaseCannotPresentAnAutomationUnreadyDeviceAsReady(readiness: Devic
         Issue.record("Enrollment should complete without optional automation setup")
         return
     }
-    #expect(message.contains("enrolled"))
+    #expect(message.contains("open apps and links"))
     #expect(model.focusedDevice?.readiness == .online)
     #expect(model.focusedDeviceID == device.id)
     #expect(defaults.string(forKey: DeviceFleetKey.currentDeviceID.rawValue) == device.id.rawValue)
@@ -1712,7 +1714,7 @@ func reservedLeaseCannotPresentAnAutomationUnreadyDeviceAsReady(readiness: Devic
     #expect(await fake.submittedRequests.isEmpty)
     #expect(model.selectedAppearanceState == .unknown)
     #expect(model.canChangeSelectedAppearance)
-    #expect(model.statusText == "0 ready · 1 connected")
+    #expect(model.statusText == "1 here")
 }
 
 @MainActor
@@ -1756,8 +1758,7 @@ func reservedLeaseCannotPresentAnAutomationUnreadyDeviceAsReady(readiness: Devic
     model.chooseDevice(apple.id)
     let action = Task { await model.toggleSelectedAppearance() }
     while await fake.submittedRequests.isEmpty { await Task.yield() }
-    #expect(model.currentActivity?.contains("Starting automation") == true)
-    #expect(model.currentActivity?.contains("passcode there") == true)
+    #expect(model.currentActivity?.contains("Starting full control") == true)
     #expect(model.selectedAppearanceState == .unknown)
     await fake.resumeSubmission()
     await action.value
@@ -1796,7 +1797,7 @@ func explicitlyUnsupportedAppleAppearanceIsNotIncludedInWrites(availability: Dev
     unpaired.isPaired = false
     let devices = [online, failure, unpaired]
     let model = testModel(coordinator: FakeFleetCoordinator(devices: devices), initialDevices: devices)
-    #expect(model.statusText == "0 ready · 3 connected")
+    #expect(model.statusText == "3 here")
     #expect(model.canStartAutomation(deviceID: failure.id))
     #expect(!model.canStartAutomation(deviceID: unpaired.id))
 }
@@ -1942,7 +1943,7 @@ func explicitlyUnsupportedAppleAppearanceIsNotIncludedInWrites(availability: Dev
 }
 
 @MainActor
-@Test func automationCheckHidesRawHTTPPayloadAndKeepsDiagnostics() async {
+@Test func automationCheckHidesRawHTTPPayloadAndKeepsTheExactError() async {
     let device = fixtureDevice(name: "Pixel", platform: .android, automationReady: false)
     let rawFailure = """
         Appium session creation failed with HTTP 500:
@@ -1959,24 +1960,24 @@ func explicitlyUnsupportedAppleAppearanceIsNotIncludedInWrites(availability: Dev
 
     await model.prepareFocusedAutomation()
 
-    #expect(model.presentedError == "Automation check failed")
+    #expect(model.presentedError == "Full control didn’t start")
     #expect(
         model.errorMessage
-            == "Unlock the device, confirm developer access and its connection to this Mac, then run the automation check again."
+            == "Fleet doesn’t recognise the error, so it can’t say what to fix."
     )
     #expect(model.errorMessage?.contains("HTTP 500") == false)
     #expect(model.errorMessage?.contains("{") == false)
     #expect(model.errorPresentation?.code == "transport_error")
-    #expect(model.diagnosticsReport?.contains("Code: transport_error") == true)
-    #expect(model.diagnosticsReport?.contains(rawFailure) == true)
+    #expect(model.exactErrorWords?.contains("Code: transport_error") == true)
+    #expect(model.exactErrorWords?.contains(rawFailure) == true)
 
     await model.refreshNow()
 
     #expect(model.errorMessage == nil)
-    #expect(model.diagnosticsReport?.contains(rawFailure) == true)
+    #expect(model.shownError == nil)
 }
 
-@Test func automationTimeoutOffersConciseRetryAndPreservesDiagnostics() {
+@Test func automationTimeoutOffersConciseRetryAndKeepsTheExactError() {
     let rawMessage =
         "WebDriverAgent did not finish starting within 180 seconds. Appium returned HTTP 500 with a transport stack trace."
 
@@ -1986,14 +1987,14 @@ func explicitlyUnsupportedAppleAppearanceIsNotIncludedInWrites(availability: Dev
         activity: "Checking automation on iPhone 15 Pro"
     )
 
-    #expect(presentation.title == "Automation check failed")
+    #expect(presentation.title == "Full control didn’t start")
     #expect(
         presentation.message
-            == "WebDriverAgent took too long to start. Keep the device unlocked and connected, then run the automation check again."
+            == "Fleet’s helper took too long to start on the device. Try again. The first start is the slowest."
     )
     #expect(presentation.message.contains("HTTP 500") == false)
-    #expect(presentation.diagnosticsReport?.contains("Code: transport_error") == true)
-    #expect(presentation.diagnosticsReport?.contains(rawMessage) == true)
+    #expect(presentation.exactWords?.contains("Code: transport_error") == true)
+    #expect(presentation.exactWords?.contains(rawMessage) == true)
 }
 
 @Test func automationFailuresPreserveSpecificXcodeAndSigningRecoverySteps() {
@@ -2013,9 +2014,9 @@ func explicitlyUnsupportedAppleAppearanceIsNotIncludedInWrites(availability: Dev
         activity: "Checking automation on iPhone 15 Pro"
     )
 
-    #expect(sdk.title == "Automation check failed")
+    #expect(sdk.title == "Full control didn’t start")
     #expect(sdk.message == sdkMessage)
-    #expect(signing.message == "Sign Fleet with an Apple Development team, then run the automation check again.")
+    #expect(signing.message == "Sign Fleet with an Apple Development team, then try again.")
 }
 
 @MainActor
@@ -2033,11 +2034,11 @@ func explicitlyUnsupportedAppleAppearanceIsNotIncludedInWrites(availability: Dev
     await model.performURLAction()
 
     #expect(model.presentedError == "Couldn’t open URL")
-    #expect(model.errorMessage == "Try again. If it keeps failing, open Settings and copy the diagnostics.")
+    #expect(model.errorMessage == "That didn’t work. Try again.")
     #expect(model.errorMessage?.contains("html") == false)
     #expect(model.errorPresentation?.code == "invalid_device")
-    #expect(model.diagnosticsReport?.contains("Code: invalid_device") == true)
-    #expect(model.diagnosticsReport?.contains("upstream unavailable") == true)
+    #expect(model.exactErrorWords?.contains("Code: invalid_device") == true)
+    #expect(model.exactErrorWords?.contains("upstream unavailable") == true)
 }
 
 @Test func technicalDetailsAreSanitizedForOutcomeAndAccessibilitySurfaces() {
@@ -2053,24 +2054,24 @@ func explicitlyUnsupportedAppleAppearanceIsNotIncludedInWrites(availability: Dev
 
     for payload in payloads {
         let safeDetail = DeviceFleetErrorPresentation.safeDetail(payload, activity: "Device action")
-        #expect(safeDetail == "Try again. If it keeps failing, open Settings and copy the diagnostics.")
+        #expect(safeDetail == "That didn’t work. Try again.")
         #expect(safeDetail != payload)
     }
 }
 
 @MainActor
-@Test func explicitAutomationFailureKeepsDiagnosticsWithoutReopeningEnrollment() async {
+@Test func explicitAutomationFailureKeepsTheExactErrorWithoutReopeningEnrollment() async {
     let device = fixtureDevice(name: "Galaxy", platform: .android, automationReady: false, readiness: .online)
     let rawFailure = #"Appium failed with HTTP 500: { "error": "session not created" }"#
     let fake = FakeFleetCoordinator(devices: [device], preparationErrorMessage: rawFailure)
     let model = testModel(coordinator: fake, initialDevices: [device])
     let selection = model.selectedDeviceIDs
     await model.startAutomation(deviceID: device.id)
-    #expect(model.presentedError == "Automation check failed")
+    #expect(model.presentedError == "Full control didn’t start")
     #expect(model.activeFlow == nil)
     #expect(model.devices.first?.readiness == .needsAttention)
     #expect(model.selectedDeviceIDs == selection)
-    #expect(model.diagnosticsReport?.contains("HTTP 500") == true)
+    #expect(model.exactErrorWords?.contains("HTTP 500") == true)
     #expect(await fake.activeLeaseCount == 0)
 }
 
@@ -2670,7 +2671,11 @@ private actor FakeFleetCoordinator: DeviceFleetCoordinating {
     second.readiness = .interacting
     await fake.replaceDevices([first, second])
     model.automaticallyRefreshDevices = true
-    try await Task.sleep(for: .milliseconds(55))
+    // Other tests share the main actor, so wait for the refresh, not for a set time.
+    let deadline = ContinuousClock.now + .seconds(5)
+    while await fake.discoveryCount <= 1, ContinuousClock.now < deadline {
+        try await Task.sleep(for: .milliseconds(5))
+    }
     #expect(await fake.discoveryCount > 1)
     #expect(await fake.healthListCount == 0)
     #expect(await fake.submittedRequests.isEmpty)
@@ -2700,7 +2705,7 @@ private actor FakeFleetCoordinator: DeviceFleetCoordinating {
     #expect(model.selectedVolumePercent == nil)
     #expect(model.selectedVolumeSummary == "Unknown")
     #expect(model.selectedBrightnessSummary == "Unknown")
-    #expect(model.selectedActionScope(.setVolume(percent: 50)) == "1 of 2 selected devices")
+    #expect(model.selectedActionScope(.setVolume(percent: 50)) == "1 of 2")
     // Reading cached labels does not submit slider drafts or a preference read.
     _ = model.selectedVolumeSummary
     _ = model.selectedBrightnessPercent
@@ -2785,4 +2790,186 @@ private actor FakeFleetCoordinator: DeviceFleetCoordinating {
     #expect(model.selectedBrightnessDetail?.contains("adaptive brightness") == true)
     await model.commitSelectedBrightness(60)
     #expect(await fake.submittedRequests.count == 1)
+}
+
+// MARK: Setup, Away and actions people make
+
+@MainActor
+@Test func hiddenDevicesComeBackOnceAndDuplicateAddressesStayHidden() {
+    let defaults = UserDefaults.isolated()
+    let phone = fixtureDevice(name: "demophone")
+    let stale = ["android:192.0.2.11:38695", "android:adb-SAMPLE0000-demo00"]
+    let hidden = #"["\#(phone.id.rawValue)","\#(stale[0])","\#(stale[1])"]"#
+    defaults.set(hidden, forKey: DeviceFleetKey.removedDeviceIDs.rawValue)
+
+    let model = testModel(
+        coordinator: FakeFleetCoordinator(devices: [phone]), defaults: defaults, initialDevices: [phone])
+    #expect(model.presentationOrderedDevices.map(\.id) == [phone.id])
+    #expect(stale.allSatisfy { model.isDeviceRemovedFromFleet(DeviceID(rawValue: $0)) })
+    #expect(defaults.string(forKey: DeviceFleetKey.removedDeviceIDsBeforeReturn.rawValue) == hidden)
+
+    // Removing one afterwards has to last.
+    defaults.set(#"["\#(phone.id.rawValue)"]"#, forKey: DeviceFleetKey.removedDeviceIDs.rawValue)
+    let relaunched = testModel(
+        coordinator: FakeFleetCoordinator(devices: [phone]), defaults: defaults, initialDevices: [phone])
+    #expect(relaunched.presentationOrderedDevices.isEmpty)
+}
+
+@MainActor
+@Test func devicesThatAreNotAroundGoUnderAway() {
+    let here = fixtureDevice(name: "Here")
+    let away = fixtureDevice(name: "Away", connections: [], readiness: .offline)
+    let model = testModel(coordinator: FakeFleetCoordinator(devices: [here, away]), initialDevices: [here, away])
+    #expect(model.hereDevices.map(\.id) == [here.id])
+    #expect(model.awayDevices.map(\.id) == [away.id])
+    #expect(model.statusText == "1 here, 1 away")
+}
+
+private actor SetupCoordinator {
+    var device: FleetDevice
+    var stored: [DeviceAction] = []
+    private(set) var namesRead: [Bool] = []
+    init(device: FleetDevice) { self.device = device }
+    func change(_ edit: @Sendable (inout FleetDevice) -> Void) { edit(&device) }
+    func readApps(names: Bool) -> [InstalledApp] {
+        namesRead.append(names)
+        return [
+            InstalledApp(
+                identifier: "org.example.review.storagebattery", name: names ? "Storage battery" : "Storagebattery",
+                isOwnBuild: true, hasProperName: names),
+            InstalledApp(identifier: "com.example.maps", name: "Maps"),
+        ]
+    }
+    func add(_ action: DeviceAction) { stored.append(action) }
+    func remove(_ id: UUID) { stored.removeAll { $0.id == id } }
+}
+
+/// The usual fake, plus setup and actions.
+private struct SetupFake: DeviceFleetCoordinating {
+    let base: FakeFleetCoordinator
+    let state: SetupCoordinator
+
+    func devices() async throws -> [FleetDevice] { [await state.device] }
+    func snapshotDevices() async throws -> [FleetDevice] { [await state.device] }
+    func activityUpdates() async -> AsyncStream<Void> { AsyncStream { $0.finish() } }
+    func discover() async throws -> [FleetDevice] { [await state.device] }
+    func browseAndroidWirelessDevices() async throws -> [AndroidWirelessCandidate] { [] }
+    func connectAndroidWirelessDevice(_ candidate: AndroidWirelessCandidate) async throws -> FleetDevice {
+        await state.device
+    }
+    func enroll(
+        deviceID: DeviceID, automationReady: Bool, validatedControls: Set<DeviceCapability>
+    ) async throws
+        -> FleetDevice
+    { await state.device }
+    func prepareAutomation(deviceID: DeviceID) async throws -> FleetDevice { await state.device }
+    func stopAutomation(deviceID: DeviceID) async throws -> FleetDevice { await state.device }
+    func stopAllAutomation() async {}
+    func setAutomationReady(_ ready: Bool, deviceID: DeviceID) async throws -> FleetDevice { await state.device }
+    func updateAlias(_ alias: String, deviceID: DeviceID) async throws -> FleetDevice { await state.device }
+    func resetAlias(deviceID: DeviceID) async throws -> FleetDevice { await state.device }
+    func forget(deviceID: DeviceID) async throws {}
+    func acquire(deviceID: DeviceID, owner: String, ttl: TimeInterval) async throws -> DeviceLease {
+        try await base.acquire(deviceID: deviceID, owner: owner, ttl: ttl)
+    }
+    func release(sessionID: UUID, owner: String) async throws {
+        try await base.release(sessionID: sessionID, owner: owner)
+    }
+    func submit(_ request: FleetJobRequest) async throws -> FleetJob { try await base.submit(request) }
+    func job(id: UUID) async throws -> FleetJob { try await base.job(id: id) }
+    func cancelJob(id: UUID) async throws {}
+    func cancelAllJobs() async {}
+    func shutdown() async {}
+    func installedApps(deviceID: DeviceID, readingNames: Bool) async throws -> [InstalledApp] {
+        await state.readApps(names: readingNames)
+    }
+    func actions(deviceID: DeviceID?) async throws -> [DeviceAction] { await state.stored }
+    func addAction(deviceID: DeviceID, appIdentifier: String, appName: String) async throws -> DeviceAction {
+        let action = DeviceAction(deviceID: deviceID, appIdentifier: appIdentifier, appName: appName)
+        await state.add(action)
+        return action
+    }
+    func removeAction(id: UUID) async throws { await state.remove(id) }
+}
+
+@MainActor
+private func setupModel(_ device: FleetDevice) -> (DeviceFleetModel, SetupCoordinator, FakeFleetCoordinator) {
+    let state = SetupCoordinator(device: device)
+    let base = FakeFleetCoordinator(devices: [device])
+    let model = DeviceFleetModel(
+        defaults: .isolated(), loginItem: NullLoginItem(), coordinator: SetupFake(base: base, state: state),
+        startsIPC: false, refreshInterval: nil, statusRefreshInterval: nil, setupCheckInterval: .milliseconds(5),
+        initialDevices: [device], initiallyLoading: false)
+    return (model, state, base)
+}
+
+@MainActor
+private func eventually(_ condition: () -> Bool) async -> Bool {
+    for _ in 0..<400 {
+        if condition() { return true }
+        try? await Task.sleep(for: .milliseconds(5))
+    }
+    return condition()
+}
+
+@MainActor
+@Test func checklistMovesOnByItselfWhenTheDeviceIsUnlocked() async {
+    var phone = fixtureDevice(name: "demophone", automationReady: false, readiness: .online)
+    phone.isDeveloperModeEnabled = false
+    phone.liveState = DeviceLiveState(isHere: true, isLocked: true, hidesDetailsUntilUnlocked: true)
+    let (model, state, _) = setupModel(phone)
+    model.beginSetup(phone.id)
+    #expect(model.setupChecklist?.title == "Unlock demophone")
+    #expect(model.statusText == "Checking demophone")
+
+    await state.change {
+        $0.liveState = DeviceLiveState(isHere: true, isLocked: false, isDeveloperModeOn: false)
+    }
+    #expect(await eventually { model.setupChecklist?.title == "Turn on Developer Mode" })
+
+    await state.change {
+        $0.isDeveloperModeEnabled = true
+        $0.liveState = DeviceLiveState(isHere: true, isLocked: false, isDeveloperModeOn: true)
+    }
+    #expect(await eventually { model.setupChecklist?.canOpenAndCapture == true })
+    #expect(model.setupChecklist?.hasFullControl == false)
+    model.cancelMenuFlow()
+    #expect(model.activeFlow == nil)
+    #expect(model.setupChecklist == nil)
+}
+
+@MainActor
+@Test func choosingAnAppMakesAOneClickAction() async throws {
+    let phone = fixtureDevice(name: "Pixel", platform: .android)
+    let (model, state, base) = setupModel(phone)
+    model.chooseDevice(phone.id)
+    model.beginCreateAction(phone.id)
+    #expect(await eventually { model.appChoices.first?.name == "Storage battery" && !model.isLoadingApps })
+    #expect(await state.namesRead == [false, true])
+    model.appSearchText = "map"
+    #expect(model.filteredAppChoices.map(\.name) == ["Maps"])
+    model.appSearchText = ""
+    model.selectApp("org.example.review.storagebattery")
+    await model.saveNewAction()
+    #expect(model.activeFlow == nil)
+
+    let action = try #require(model.actions(for: phone.id).first)
+    #expect(action.title == "Open Storage battery")
+    await model.runDeviceAction(action)
+    #expect(
+        await base.submittedRequests.last?.command
+            == .launchApp(applicationIdentifier: "org.example.review.storagebattery"))
+    #expect(model.line(for: phone) == "Opened Storage battery")
+
+    await model.removeDeviceAction(action)
+    #expect(model.actions(for: phone.id).isEmpty)
+}
+
+@Test func macFaultsAreNamedAsTheMacsAndKeepTheRealError() {
+    let error = DeviceFleetError.macFault(.nodeMissing, detail: "env: node: No such file or directory")
+    let shown = DeviceFleetErrorPresentation.make(error: error, activity: "Starting automation on iPhone")
+    #expect(shown.title == "This one is your Mac")
+    #expect(shown.message == MacFault.nodeMissing.summary)
+    #expect(!shown.message.localizedCaseInsensitiveContains("unlock"))
+    #expect(shown.exactWords?.contains("env: node: No such file or directory") == true)
 }

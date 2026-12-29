@@ -66,6 +66,10 @@ public struct DeviceOperationResult: Codable, Equatable, Identifiable, Sendable 
     public var status: DeviceOperationStatus
     public var output: DeviceCommandOutput?
     public var errorMessage: String?
+    /// Stable name for the kind of failure, such as `device_locked` or `mac_node_missing`.
+    public var errorCode: String?
+    /// Set while the job is held up by a question on the device's screen.
+    public var waitingOn: DevicePrompt?
     public var startedAt: Date?
     public var finishedAt: Date?
 
@@ -74,6 +78,8 @@ public struct DeviceOperationResult: Codable, Equatable, Identifiable, Sendable 
         status: DeviceOperationStatus = .queued,
         output: DeviceCommandOutput? = nil,
         errorMessage: String? = nil,
+        errorCode: String? = nil,
+        waitingOn: DevicePrompt? = nil,
         startedAt: Date? = nil,
         finishedAt: Date? = nil
     ) {
@@ -81,6 +87,8 @@ public struct DeviceOperationResult: Codable, Equatable, Identifiable, Sendable 
         self.status = status
         self.output = output
         self.errorMessage = errorMessage
+        self.errorCode = errorCode
+        self.waitingOn = waitingOn
         self.startedAt = startedAt
         self.finishedAt = finishedAt
     }
@@ -111,6 +119,27 @@ public struct FleetJob: Codable, Equatable, Identifiable, Sendable {
     }
 }
 
+/// The parts of the coordinator that ask devices about themselves.
+public struct DeviceFleetServices: Sendable {
+    public var stateProbe: (any DeviceStateProbing)?
+    public var appListers: [DevicePlatform: any InstalledAppListing]
+    public var actionStore: DeviceActionStore?
+    /// How often to check a running job for a question on the device's screen.
+    public var promptCheckInterval: Duration
+
+    public init(
+        stateProbe: (any DeviceStateProbing)? = nil,
+        appListers: [DevicePlatform: any InstalledAppListing] = [:],
+        actionStore: DeviceActionStore? = nil,
+        promptCheckInterval: Duration = .seconds(6)
+    ) {
+        self.stateProbe = stateProbe
+        self.appListers = appListers
+        self.actionStore = actionStore
+        self.promptCheckInterval = promptCheckInterval
+    }
+}
+
 public actor DeviceFleetCoordinator {
     private struct ManualAutomationContext {
         var automaticLease: DeviceLease?
@@ -128,7 +157,10 @@ public actor DeviceFleetCoordinator {
     private let automationManager: (any AutomationSessionManaging)?
     private let androidWirelessBrowser: (any AndroidWirelessBrowsing)?
     private let androidWirelessConnector: (any AndroidWirelessConnecting)?
+    private let services: DeviceFleetServices
     private let perDeviceOperationGate = PerDeviceOperationGate()
+    private var stateChecks: [DeviceID: Date] = [:]
+    private var runningStateChecks: Set<DeviceID> = []
     private var jobs: [UUID: FleetJob] = [:]
     private var jobTasks: [UUID: Task<Void, Never>] = [:]
     private var cancelledJobIDs: Set<UUID> = []
@@ -146,7 +178,8 @@ public actor DeviceFleetCoordinator {
         leaseManager: DeviceLeaseManager = DeviceLeaseManager(),
         operationPool: DeviceOperationPool = DeviceOperationPool(limit: 2),
         artifactValidator: ArtifactValidator = ArtifactValidator(),
-        automationManager: (any AutomationSessionManaging)? = nil
+        automationManager: (any AutomationSessionManaging)? = nil,
+        services: DeviceFleetServices = DeviceFleetServices()
     ) {
         self.inventory = inventory
         self.discovery = discovery
@@ -155,6 +188,7 @@ public actor DeviceFleetCoordinator {
         self.operationPool = operationPool
         self.artifactValidator = artifactValidator
         self.automationManager = automationManager
+        self.services = services
         self.androidWirelessBrowser = nil
         self.androidWirelessConnector = nil
     }
@@ -168,7 +202,8 @@ public actor DeviceFleetCoordinator {
         artifactValidator: ArtifactValidator = ArtifactValidator(),
         automationManager: (any AutomationSessionManaging)? = nil,
         androidWirelessBrowser: (any AndroidWirelessBrowsing)?,
-        androidWirelessConnector: (any AndroidWirelessConnecting)?
+        androidWirelessConnector: (any AndroidWirelessConnecting)?,
+        services: DeviceFleetServices = DeviceFleetServices()
     ) {
         self.inventory = inventory
         self.discovery = discovery
@@ -177,6 +212,7 @@ public actor DeviceFleetCoordinator {
         self.operationPool = operationPool
         self.artifactValidator = artifactValidator
         self.automationManager = automationManager
+        self.services = services
         self.androidWirelessBrowser = androidWirelessBrowser
         self.androidWirelessConnector = androidWirelessConnector
     }
@@ -212,6 +248,7 @@ public actor DeviceFleetCoordinator {
         var result = devices
         let leases = Dictionary(uniqueKeysWithValues: await leaseManager.activeLeases().map { ($0.deviceID, $0) })
         for index in result.indices {
+            result[index].activeOwner = interactions[result[index].id]?.owner ?? leases[result[index].id]?.owner
             if let interaction = interactions[result[index].id] {
                 result[index].readiness = .interacting
                 result[index].statusDetail = "\(interaction.owner): \(interaction.action)"
@@ -230,7 +267,153 @@ public actor DeviceFleetCoordinator {
         let reconciled = try await inventory.reconcile(discovered: discovered)
         let result = try await revalidateAutomationReadiness(in: reconciled)
         publishActivityChange()
+        checkStatesInBackground(of: result)
         return result
+    }
+
+    /// Asks each paired device that hasn't answered lately, without holding up
+    /// the list. Asking is also what makes a quiet iPhone or iPad reconnect.
+    private func checkStatesInBackground(of devices: [FleetDevice]) {
+        guard services.stateProbe != nil else { return }
+        let now = Date()
+        for device in devices where device.isPaired && interactions[device.id] == nil {
+            guard device.platform == .apple || device.isReachable else { continue }
+            let interval: TimeInterval = device.setupStage == .ready ? 60 : 20
+            guard now.timeIntervalSince(stateChecks[device.id] ?? .distantPast) >= interval else { continue }
+            Task { await self.checkState(of: device.id) }
+        }
+    }
+
+    /// Agents ask for the list while the menu is closed, when nothing else keeps
+    /// lock state, battery and on-screen questions up to date. Reads the devices
+    /// that are here, at most every 15 seconds, and never waits long for one.
+    func refreshStates(waitingAtMost limit: Duration = .seconds(3)) async {
+        guard services.stateProbe != nil, let devices = try? await inventory.devices() else { return }
+        let start = Date()
+        let due = devices.filter {
+            $0.isEnrolled && $0.isReachable && interactions[$0.id] == nil
+                && start.timeIntervalSince(stateChecks[$0.id] ?? .distantPast) >= 15
+        }.map(\.id)
+        for deviceID in due { Task { await self.checkState(of: deviceID) } }
+        let deadline = ContinuousClock.now + limit
+        while ContinuousClock.now < deadline,
+            due.contains(where: { runningStateChecks.contains($0) || (stateChecks[$0] ?? .distantPast) < start })
+        {
+            try? await Task.sleep(for: .milliseconds(25))
+            if Task.isCancelled { return }
+        }
+    }
+
+    /// Asks one device about itself and saves what it says.
+    private func checkState(of deviceID: DeviceID) async {
+        guard !isShuttingDown, let probe = services.stateProbe, !runningStateChecks.contains(deviceID),
+            let asked = try? await inventory.device(id: deviceID)
+        else { return }
+        guard runningStateChecks.insert(deviceID).inserted else { return }
+        defer { runningStateChecks.remove(deviceID) }
+        stateChecks[deviceID] = Date()
+        guard let answer = await probe.probe(asked), var device = try? await inventory.device(id: deviceID) else {
+            return
+        }
+        let before = device
+        device.apply(answer)
+        guard device != before else { return }
+        _ = try? await inventory.update(device)
+        publishActivityChange()
+    }
+
+    /// Looks at one device again and says what it needs next. Safe to call every
+    /// couple of seconds: it only looks at the platform in question.
+    public func setupChecklist(deviceID: DeviceID) async throws -> DeviceSetupChecklist {
+        try ensureRunning()
+        guard let device = try await inventory.device(id: deviceID) else {
+            throw DeviceFleetError.invalidDevice("Device \(deviceID.rawValue) was not found")
+        }
+        if interactions[deviceID] == nil {
+            if let found = try? await discovery.discover(only: device.platform), !found.isEmpty {
+                _ = try await inventory.reconcile(discovered: found, only: device.platform)
+            }
+            await checkState(of: deviceID)
+        }
+        guard let current = try await inventory.device(id: deviceID) else {
+            throw DeviceFleetError.invalidDevice("Device \(deviceID.rawValue) was not found")
+        }
+        return DeviceSetupChecklist(device: current)
+    }
+
+    /// `setupChecklist`, plus the one step Fleet can do for itself: adding a
+    /// device whose own steps are finished. Only for someone who asked to set it up.
+    public func continueSetup(deviceID: DeviceID) async throws -> DeviceSetupChecklist {
+        let checklist = try await setupChecklist(deviceID: deviceID)
+        guard let device = try await inventory.device(id: deviceID), device.setupStage == .notAdded else {
+            return checklist
+        }
+        return DeviceSetupChecklist(device: try await enroll(deviceID: deviceID))
+    }
+
+    public func installedApps(deviceID: DeviceID, readingNames: Bool = true) async throws -> [InstalledApp] {
+        try ensureRunning()
+        guard let device = try await inventory.device(id: deviceID), device.isEnrolled else {
+            throw DeviceFleetError.invalidDevice("Set up the device before listing its apps")
+        }
+        guard device.isReachable else { throw DeviceFleetError.invalidDevice("\(device.name) isn’t here right now") }
+        guard let lister = services.appListers[device.platform] else {
+            throw DeviceFleetError.transport("Listing apps isn’t available")
+        }
+        do {
+            return try await lister.apps(on: device, readingNames: readingNames)
+        } catch {
+            throw explained(error, on: device)
+        }
+    }
+
+    public func actions(deviceID: DeviceID? = nil) async throws -> [DeviceAction] {
+        let all = try await services.actionStore?.actions() ?? []
+        return deviceID.map { id in all.filter { $0.deviceID == id } } ?? all
+    }
+
+    public func addAction(deviceID: DeviceID, appIdentifier: String, appName: String) async throws -> DeviceAction {
+        try ensureRunning()
+        let appIdentifier = appIdentifier.trimmingCharacters(in: .whitespacesAndNewlines)
+        let appName = appName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let store = services.actionStore else {
+            throw DeviceFleetError.transport("Saving actions isn’t available")
+        }
+        guard let device = try await inventory.device(id: deviceID), device.isEnrolled else {
+            throw DeviceFleetError.invalidDevice("Set up the device before giving it an action")
+        }
+        try FleetValidation.validate(.launchApp(applicationIdentifier: appIdentifier), for: device)
+        let action = try await store.add(
+            DeviceAction(
+                deviceID: deviceID, appIdentifier: appIdentifier,
+                appName: appName.isEmpty ? appIdentifier : String(appName.prefix(80))))
+        publishActivityChange()
+        return action
+    }
+
+    public func removeAction(id: UUID) async throws {
+        guard let store = services.actionStore else {
+            throw DeviceFleetError.transport("Saving actions isn’t available")
+        }
+        try await store.remove(id: id)
+        publishActivityChange()
+    }
+
+    public func runAction(id: UUID, owner: String, leases: [LeaseReference] = []) async throws -> FleetJob {
+        guard let action = try await actions().first(where: { $0.id == id }) else {
+            throw DeviceFleetError.invalidDevice("That action no longer exists")
+        }
+        return try await submit(
+            FleetJobRequest(target: .devices([action.deviceID]), command: action.command, owner: owner, leases: leases))
+    }
+
+    /// Swaps a tool's wording for the thing a person needs to do, when that's what it means.
+    private func explained(_ error: any Error, on device: FleetDevice) -> any Error {
+        guard case let .commandFailed(_, _, message)? = error as? DeviceFleetError,
+            let need = AutomationFailureClassifier.deviceNeed(in: message)
+        else { return error }
+        return DeviceFleetError.deviceNeeds(
+            need, device: device.name, detail: AutomationFailureClassifier.tail(of: message, limit: 400))
     }
 
     /// Returns currently advertised Android Wireless debugging services. This
@@ -331,15 +514,15 @@ public actor DeviceFleetCoordinator {
         }
     }
 
-    private func prepareAutomationWithinOperation(deviceID: DeviceID) async throws -> FleetDevice {
+    private func prepareAutomationWithinOperation(deviceID: DeviceID, jobID: UUID? = nil) async throws -> FleetDevice {
         try ensureRunning()
         guard let automationManager else {
-            throw DeviceFleetError.transport(
-                "The Appium runtime is unavailable; install or configure the managed automation runtime")
+            throw DeviceFleetError.macFault(.helperMissing, detail: "Build WebDriverAgent with Xcode to add it")
         }
         guard let device = try await inventory.device(id: deviceID), device.isEnrolled else {
             throw DeviceFleetError.invalidDevice("Enroll the device before preparing automation")
         }
+        guard !device.isOlderApple else { throw DeviceFleetError.tooOld(device.tooOldReason) }
         guard device.isReachable else {
             throw DeviceFleetError.invalidDevice("\(device.name) is offline")
         }
@@ -353,11 +536,19 @@ public actor DeviceFleetCoordinator {
         let generation = UUID()
         automationPreparationGenerations[deviceID] = generation
         do {
-            _ = try await automationManager.prepare(device: device)
+            do {
+                let promptWatch = Task { await self.watchPreparation(deviceID: deviceID, jobID: jobID) }
+                defer { promptWatch.cancel() }
+                _ = try await automationManager.prepare(device: device)
+            } catch {
+                await setPrompt(nil, jobID: jobID, deviceID: deviceID)
+                throw error
+            }
+            await setPrompt(nil, jobID: jobID, deviceID: deviceID)
             try ensureCurrentAutomationPreparation(generation, deviceID: deviceID)
             guard await automationManager.probe(deviceID: deviceID) else {
                 throw DeviceFleetError.transport(
-                    "Automation started but did not pass its device health check. Unlock \(device.name) and try again."
+                    "Full control started on \(device.name), but the device then stopped answering"
                 )
             }
             try ensureCurrentAutomationPreparation(generation, deviceID: deviceID)
@@ -371,7 +562,7 @@ public actor DeviceFleetCoordinator {
                 if automationPreparationGenerations[deviceID] == generation {
                     await invalidateAutomationReadiness(
                         deviceID: deviceID,
-                        failure: isCancellation(error) ? nil : error
+                        issue: isCancellation(error) ? nil : AutomationIssue(error)
                     )
                     if automationPreparationGenerations[deviceID] == generation {
                         automationPreparationGenerations.removeValue(forKey: deviceID)
@@ -454,10 +645,7 @@ public actor DeviceFleetCoordinator {
             throw DeviceFleetError.invalidDevice("Device \(deviceID.rawValue) was not found")
         }
         device.isAutomationReady = ready
-        if !ready {
-            device.readiness = .online
-            device.statusDetail = nil
-        }
+        device.automationIssue = nil
         device.recomputeReadiness()
         _ = try await inventory.update(device)
         publishActivityChange()
@@ -685,23 +873,27 @@ public actor DeviceFleetCoordinator {
             interactions[deviceID] = (
                 request.owner,
                 needsAutomation
-                    ? "Starting automation for \(request.command.activityDescription.lowercased()); unlock \(device.name) if prompted"
+                    ? "Starting automation for \(request.command.activityDescription.lowercased()); this takes a minute or two"
                     : request.command.activityDescription
             )
             setResultStatus(jobID: jobID, deviceID: deviceID, status: .running, at: started)
 
             if needsAutomation {
                 do {
-                    device = try await prepareAutomationWithinOperation(deviceID: deviceID)
+                    device = try await prepareAutomationWithinOperation(deviceID: deviceID, jobID: jobID)
                 } catch is CancellationError {
                     throw CancellationError()
                 } catch DeviceFleetError.cancelled {
                     throw CancellationError()
                 } catch {
-                    throw DeviceFleetError.transport(
-                        "Automation could not start for \(device.name). Unlock the device if prompted, then try again. "
-                            + error.localizedDescription
-                    )
+                    // A named cause already says whose fault it is. Anything
+                    // else goes through as it came, with no advice attached.
+                    switch error as? DeviceFleetError {
+                    case .macFault, .deviceNeeds, .invalidDevice: throw error
+                    default:
+                        throw DeviceFleetError.transport(
+                            "Full control didn’t start on \(device.name). The error was: \(error.localizedDescription)")
+                    }
                 }
                 try Task.checkCancellation()
                 interactions[deviceID] = (request.owner, request.command.activityDescription)
@@ -710,17 +902,14 @@ public actor DeviceFleetCoordinator {
 
             let output: DeviceCommandOutput
             do {
+                let promptWatch = Task { await self.watchForPrompt(jobID: jobID, device: device, command: command) }
+                defer { promptWatch.cancel() }
                 output = try await adapter.execute(command, on: device)
                 try Task.checkCancellation()
             } catch {
-                if !(error is CancellationError), isTransportOrCommandFailure(error) {
-                    await markDeviceNeedsAttention(
-                        deviceID: deviceID,
-                        command: request.command,
-                        error: error
-                    )
-                }
-                throw error
+                if error is CancellationError || Task.isCancelled { throw error }
+                await noteCommandFailure(deviceID: deviceID, command: request.command)
+                throw explained(error, on: device)
             }
             await finishOperation(
                 deviceID: deviceID,
@@ -749,8 +938,8 @@ public actor DeviceFleetCoordinator {
                 devicePermit: devicePermit
             )
             return DeviceOperationResult(
-                deviceID: deviceID, status: .failed, errorMessage: error.localizedDescription, startedAt: started,
-                finishedAt: Date())
+                deviceID: deviceID, status: .failed, errorMessage: error.localizedDescription,
+                errorCode: (error as? DeviceFleetError)?.code, startedAt: started, finishedAt: Date())
         }
     }
 
@@ -762,6 +951,7 @@ public actor DeviceFleetCoordinator {
         devicePermit: DeviceOperationPermit
     ) async {
         interactions.removeValue(forKey: deviceID)
+        await setPrompt(nil, jobID: nil, deviceID: deviceID)
         if let lease = automaticLease {
             try? await leaseManager.release(sessionID: lease.id, owner: owner)
         }
@@ -831,38 +1021,73 @@ public actor DeviceFleetCoordinator {
         }
     }
 
-    private func markDeviceNeedsAttention(
-        deviceID: DeviceID,
-        command: DeviceCommand,
-        error: any Error
-    ) async {
-        guard var device = try? await inventory.device(id: deviceID) else { return }
-        let isAutomationCommand = command.requiresAutomation(on: device.platform)
-        if isAutomationCommand {
-            automationPreparationGenerations.removeValue(forKey: deviceID)
-            await automationManager?.stop(deviceID: deviceID)
-            device.isAutomationReady = false
+    /// One failed command says nothing about the whole device. The only thing
+    /// worth checking is whether full control itself went away.
+    private func noteCommandFailure(deviceID: DeviceID, command: DeviceCommand) async {
+        guard let device = try? await inventory.device(id: deviceID), device.isAutomationReady,
+            command.requiresAutomation(on: device.platform),
+            await automationManager?.probe(deviceID: deviceID) != true
+        else { return }
+        automationPreparationGenerations.removeValue(forKey: deviceID)
+        await automationManager?.stop(deviceID: deviceID)
+        await invalidateAutomationReadiness(deviceID: deviceID, issue: .stopped)
+    }
+
+    /// Reports a question on the device's screen while a job waits behind it.
+    private func watchForPrompt(jobID: UUID, device: FleetDevice, command: DeviceCommand) async {
+        let started = ContinuousClock.now
+        // Without full control Fleet can't see an iPhone's screen, so the best
+        // it can do is say that something which is normally quick isn't.
+        let canSeeScreen = device.platform == .android || device.isAutomationReady
+        while !Task.isCancelled {
+            guard (try? await Task.sleep(for: services.promptCheckInterval)) != nil else { break }
+            var prompt: DevicePrompt?
+            if canSeeScreen {
+                prompt = await services.stateProbe?.probe(device)?.prompt
+            } else if started.duration(to: .now) > services.promptCheckInterval * 10 {
+                prompt = DevicePrompt(
+                    message: "Taking longer than usual. Check \(device.name) for a question", isConfirmed: false)
+            }
+            guard !Task.isCancelled else { break }
+            await setPrompt(prompt, jobID: jobID, deviceID: device.id)
         }
-        device.readiness = device.isReachable ? .needsAttention : .offline
-        device.statusDetail =
-            isAutomationCommand
-            ? "Automation failed: \(error.localizedDescription)"
-            : "Last command failed: \(error.localizedDescription)"
+    }
+
+    /// Says so while full control is held up by a question on the device.
+    private func watchPreparation(deviceID: DeviceID, jobID: UUID?) async {
+        while !Task.isCancelled {
+            guard (try? await Task.sleep(for: .milliseconds(500))) != nil else { return }
+            guard let prompt = await automationManager?.waitingOn(deviceID: deviceID), !Task.isCancelled else {
+                continue
+            }
+            await setPrompt(prompt, jobID: jobID, deviceID: deviceID)
+        }
+    }
+
+    private func setPrompt(_ prompt: DevicePrompt?, jobID: UUID?, deviceID: DeviceID) async {
+        if let jobID, var job = jobs[jobID],
+            let index = job.results.firstIndex(where: { $0.deviceID == deviceID && $0.status == .running }),
+            job.results[index].waitingOn != prompt
+        {
+            job.results[index].waitingOn = prompt
+            jobs[jobID] = job
+        }
+        guard var device = try? await inventory.device(id: deviceID), device.liveState?.prompt != prompt else { return }
+        var state = device.liveState ?? DeviceLiveState(isHere: true)
+        state.prompt = prompt
+        device.liveState = state
         _ = try? await inventory.update(device)
+        publishActivityChange()
     }
 
     private func invalidateAutomationReadiness(
         deviceID: DeviceID,
-        failure: (any Error)? = nil
+        issue: AutomationIssue? = nil
     ) async {
         guard var device = try? await inventory.device(id: deviceID) else { return }
         device.isAutomationReady = false
-        if let failure, device.isReachable {
-            device.readiness = .needsAttention
-            device.statusDetail = "Automation failed: \(failure.localizedDescription)"
-        } else {
-            device.recomputeReadiness()
-        }
+        device.automationIssue = issue
+        device.recomputeReadiness()
         _ = try? await inventory.update(device)
     }
 
@@ -877,26 +1102,11 @@ public actor DeviceFleetCoordinator {
             await perDeviceOperationGate.release(probePermit)
             guard !healthy else { continue }
             result[index].isAutomationReady = false
-            if result[index].isReachable {
-                result[index].readiness = .needsAttention
-                result[index].statusDetail = "Automation session is no longer responding"
-            } else {
-                result[index].recomputeReadiness()
-            }
+            result[index].automationIssue = result[index].isReachable ? .stopped : nil
+            result[index].recomputeReadiness()
             _ = try await inventory.update(result[index])
         }
         return result
-    }
-
-    private func isTransportOrCommandFailure(_ error: any Error) -> Bool {
-        guard let fleetError = error as? DeviceFleetError else { return true }
-        switch fleetError {
-        case .transport, .commandFailed, .appiumSessionUnavailable:
-            return true
-        case .invalidDiscoveryData, .invalidDevice, .unsupportedCapability, .invalidURL, .invalidArtifact,
-            .leaseConflict, .leaseNotFound, .leaseOwnerMismatch, .jobNotFound, .cancelled:
-            return false
-        }
     }
 
     private func isCancellation(_ error: any Error) -> Bool {

@@ -34,6 +34,27 @@ public protocol DeviceFleetCoordinating: Sendable {
     func cancelJob(id: UUID) async throws
     func cancelAllJobs() async
     func shutdown() async
+    func continueSetup(deviceID: DeviceID) async throws -> DeviceSetupChecklist
+    func installedApps(deviceID: DeviceID, readingNames: Bool) async throws -> [InstalledApp]
+    func actions(deviceID: DeviceID?) async throws -> [DeviceAction]
+    func addAction(deviceID: DeviceID, appIdentifier: String, appName: String) async throws -> DeviceAction
+    func removeAction(id: UUID) async throws
+}
+
+/// Coordinators that only list and drive devices don't have to know about setup or actions.
+public extension DeviceFleetCoordinating {
+    func continueSetup(deviceID: DeviceID) async throws -> DeviceSetupChecklist {
+        guard let device = try await snapshotDevices().first(where: { $0.id == deviceID }) else {
+            throw DeviceFleetError.invalidDevice("Device \(deviceID.rawValue) was not found")
+        }
+        return DeviceSetupChecklist(device: device)
+    }
+    func installedApps(deviceID: DeviceID, readingNames: Bool) async throws -> [InstalledApp] { [] }
+    func actions(deviceID: DeviceID?) async throws -> [DeviceAction] { [] }
+    func addAction(deviceID: DeviceID, appIdentifier: String, appName: String) async throws -> DeviceAction {
+        DeviceAction(deviceID: deviceID, appIdentifier: appIdentifier, appName: appName)
+    }
+    func removeAction(id: UUID) async throws {}
 }
 
 extension DeviceFleetCoordinator: DeviceFleetCoordinating {}
@@ -57,15 +78,26 @@ public enum DeviceFleetPreviewState: String, CaseIterable, Sendable {
     case removeDevice = "remove-device"
     case customIcon = "custom-icon"
     case automationFailure = "automation-failure"
-    case diagnostics
+    case error
     case addAndroidWireless = "add-android-wireless"
     case addAndroidConnectionFailure = "add-android-connection-failure"
     case multiSelection = "multi-selection"
     case mixedDeviceSettings = "mixed-device-settings"
     case settingsAccessibility = "settings-accessibility"
+    case simpleList = "simple-list"
+    case simpleListAway = "simple-list-away"
+    case setupUnlock = "setup-unlock"
+    case setupDeveloperMode = "setup-developer-mode"
+    case setupMacFault = "setup-mac-fault"
+    case createAction = "create-action"
+    case olderPhone = "older-phone"
+    case olderPhoneSetup = "older-phone-setup"
+    case olderPhoneTrust = "older-phone-trust"
+
+    var awayExpanded: Bool { self == .simpleListAway }
 
     var settingsExpanded: Bool {
-        self == .settings || self == .partialFailure || self == .diagnostics || self == .mixedDeviceSettings
+        self == .settings || self == .partialFailure || self == .mixedDeviceSettings
             || self == .settingsAccessibility
     }
     var setupExpanded: Bool { self == .mixed }
@@ -89,6 +121,8 @@ public enum DeviceFleetMenuFlow: Equatable, Sendable {
     case renameDevice(DeviceID)
     case removeConfirmation(DeviceID)
     case removeDone(String)
+    case setup(DeviceID)
+    case createAction(DeviceID)
 }
 
 public enum FleetPresentationItem: Identifiable, Equatable, Sendable {
@@ -113,6 +147,7 @@ public enum DeviceSelectionMode: Equatable, Sendable {
 public enum SelectedAppearanceState: String, Equatable, Sendable {
     case light
     case dark
+    case automatic
     case mixed
     case unknown
     case unavailable
@@ -121,6 +156,7 @@ public enum SelectedAppearanceState: String, Equatable, Sendable {
         switch self {
         case .light: "Light"
         case .dark: "Dark"
+        case .automatic: "Automatic"
         case .mixed: "Mixed"
         case .unknown: "Unknown"
         case .unavailable: "Unavailable"
@@ -146,11 +182,25 @@ public struct DeviceIconChoice: Identifiable, Equatable, Sendable {
 @Observable
 @MainActor
 public final class DeviceFleetModel: MenuBarAppModel {
-    public static let appIdentity = AppIdentity(
-        name: "Fleet",
-        bundleIdentifier: "org.example.review.DeviceFleet",
-        supportDirectoryName: "Fleet Review"
-    )
+    /// The installed app's identity. A copy built for testing names itself in
+    /// its Info.plist, which also gives it its own settings, inventory, and
+    /// socket, so it can run beside the real one without touching any of them.
+    public static let appIdentity =
+        testCopyIdentity(in: .main)
+        ?? AppIdentity(
+            name: "Fleet",
+            bundleIdentifier: installedBundleIdentifier,
+            supportDirectoryName: "Fleet Review"
+        )
+
+    private static let installedBundleIdentifier = "org.example.review.DeviceFleet"
+
+    private static func testCopyIdentity(in bundle: Bundle) -> AppIdentity? {
+        guard let name = bundle.object(forInfoDictionaryKey: "DeviceFleetTestCopyName") as? String, !name.isEmpty,
+            let identifier = bundle.bundleIdentifier, identifier != installedBundleIdentifier
+        else { return nil }
+        return AppIdentity(name: name, bundleIdentifier: identifier, supportDirectoryName: name)
+    }
     public static let shared = DeviceFleetModel()
 
     public let identity: AppIdentity
@@ -193,6 +243,16 @@ public final class DeviceFleetModel: MenuBarAppModel {
     public private(set) var selectedAndroidWirelessCandidateID: String?
     public private(set) var devicePreferences: [DeviceID: DevicePreferences] = [:]
     public private(set) var preferenceReadRevision = 0
+    public private(set) var setupChecklist: DeviceSetupChecklist?
+    public private(set) var deviceActions: [DeviceAction] = []
+    public private(set) var appChoices: [InstalledApp] = []
+    public private(set) var isLoadingApps = false
+    public var showsSetupDetails = false
+    public private(set) var selectedAppIdentifier: String?
+    public private(set) var otherActionDeviceIDs: Set<DeviceID> = []
+    public var appSearchText = ""
+    /// A short "Opened Storage battery" shown in place of the device's status for a moment.
+    public private(set) var recentOutcomes: [DeviceID: String] = [:]
 
     private let coordinator: any DeviceFleetCoordinating
     private let preferences: Preferences
@@ -209,8 +269,11 @@ public final class DeviceFleetModel: MenuBarAppModel {
     private var removedDeviceIDs: Set<String>
     private var flowDismissTask: Task<Void, Never>?
     private var agentConnectionPresentation: DeviceFleetErrorPresentation?
-    private var lastDiagnosticsReport: String?
+    private var dismissedError: DeviceFleetErrorPresentation?
     private var addFlowGeneration = 0
+    private var setupTask: Task<Void, Never>?
+    private var appsTask: Task<Void, Never>?
+    private let setupCheckInterval: Duration
     private var hasStarted = false
     private var presentationOrderIDs: [DeviceID]
 
@@ -218,52 +281,50 @@ public final class DeviceFleetModel: MenuBarAppModel {
         presentationOrderedDevices.contains(where: \.isReachable)
     }
 
+    /// A phone, whatever state the phones are in. A device that wants something
+    /// says so in the menu, and full control that has run out isn't a fault.
     public var statusSymbol: MenuBarSymbol {
+        // A test copy can sit beside the real Fleet, so it must look different there too.
+        if identity.bundleIdentifier != Self.installedBundleIdentifier { return .name("testtube.2") }
         if isWorking { return .name("dot.radiowaves.left.and.right") }
-        if presentationOrderedDevices.contains(where: { $0.readiness == .needsAttention }) {
-            return .name("exclamationmark.circle")
-        }
-        if isConnected { return .name("iphone.gen3") }
-        return .name("iphone.slash")
+        return .name(isConnected ? "iphone.gen3" : "iphone.slash")
     }
 
     public var statusText: String {
+        if case let .setup(deviceID) = activeFlow, let device = devices.first(where: { $0.id == deviceID }) {
+            return "Checking \(device.name)"
+        }
         guard !isLoading else { return "Discovering devices…" }
         let fleetDevices = presentationOrderedDevices
         guard !fleetDevices.isEmpty else { return "No devices in fleet" }
-        let connected = fleetDevices.filter { $0.isReachable }
-        let ready = connected.filter { isReadyForBasicActions($0) && $0.isAutomationReady }.count
-        let connectedOnly = connected.count - ready
-        return "\(ready) ready · \(connectedOnly) connected"
+        let away = fleetDevices.filter(\.isAway).count
+        return away == 0 ? "\(fleetDevices.count) here" : "\(fleetDevices.count - away) here, \(away) away"
     }
 
     public var presentedError: String? {
         errorPresentation?.title ?? agentConnectionError
     }
 
-    public var diagnosticsReport: String? {
-        if let errorPresentation { return errorPresentation.diagnosticsReport }
-        if let agentConnectionPresentation { return agentConnectionPresentation.diagnosticsReport }
-        if let lastDiagnosticsReport { return lastDiagnosticsReport }
-        if let outcome = focusedDeviceID.flatMap({ lastOutcomes[$0] }),
-            outcome.status == .failed || outcome.status == .cancelled,
-            let rawMessage = outcome.errorMessage ?? outcome.output?.message
-        {
-            return DeviceFleetErrorPresentation.make(
-                rawMessage: rawMessage,
-                code: "job_failed",
-                activity: "Device action"
-            ).diagnosticsReport
+    /// The error to show over the menu. An error in a flow is shown by the flow.
+    public var shownError: DeviceFleetErrorPresentation? {
+        errorPresentation ?? agentConnectionPresentation
+    }
+
+    public var exactErrorWords: String? { shownError?.exactWords }
+
+    public func dismissError() {
+        if errorPresentation == nil {
+            agentConnectionPresentation = nil
+        } else {
+            dismissedError = errorPresentation
+            clearError()
         }
-        if let statusDetail = focusedDevice?.statusDetail,
-            DeviceFleetErrorPresentation.isTechnicalPayload(statusDetail)
-        {
-            return DeviceFleetErrorPresentation.make(
-                rawMessage: statusDetail,
-                activity: "Device status"
-            ).diagnosticsReport
-        }
-        return nil
+    }
+
+    /// What the device being set up is asking for right now.
+    public var setupPrompt: DevicePrompt? {
+        guard case let .setup(deviceID) = activeFlow else { return nil }
+        return devices.first { $0.id == deviceID }?.liveState?.prompt
     }
 
     public var focusedDevice: FleetDevice? {
@@ -284,8 +345,11 @@ public final class DeviceFleetModel: MenuBarAppModel {
             .filter { !removedDeviceIDs.contains($0.id.rawValue) }
     }
 
+    public var hereDevices: [FleetDevice] { presentationOrderedDevices.filter { !$0.isAway } }
+    public var awayDevices: [FleetDevice] { presentationOrderedDevices.filter(\.isAway) }
+
     public var presentationItems: [FleetPresentationItem] {
-        presentationOrderedDevices.map(FleetPresentationItem.device) + [.addDevice]
+        hereDevices.map(FleetPresentationItem.device) + [.addDevice]
     }
 
     public var targetDevices: [FleetDevice] {
@@ -301,7 +365,7 @@ public final class DeviceFleetModel: MenuBarAppModel {
     public func selectedActionScope(_ command: DeviceCommand) -> String? {
         let eligibleCount = eligibleSelectedDevices(for: command).count
         guard eligibleCount != targetDevices.count else { return nil }
-        return "\(eligibleCount) of \(targetDevices.count) selected devices"
+        return "\(eligibleCount) of \(targetDevices.count)"
     }
 
     public var screenshotSelectionScope: String? {
@@ -315,6 +379,11 @@ public final class DeviceFleetModel: MenuBarAppModel {
     public func performSelectedAction(_ command: DeviceCommand) async {
         let targetIDs = eligibleSelectedDevices(for: command).map(\.id)
         _ = await submit(command, to: targetIDs, activity: command.activityDescription)
+    }
+
+    /// An action from one device's own menu, whatever else is picked.
+    public func perform(_ command: DeviceCommand, on deviceID: DeviceID) async {
+        _ = await submit(command, to: [deviceID], activity: command.activityDescription)
     }
 
     public func takeSelectedScreenshots() async {
@@ -363,6 +432,8 @@ public final class DeviceFleetModel: MenuBarAppModel {
                 && devicePreferences[$0.id]?.canSetAppearance == true
         }
         guard !supported.isEmpty else { return .unavailable }
+        let automatic = supported.filter { devicePreferences[$0.id]?.isAppearanceAutomatic == true }
+        if !automatic.isEmpty { return automatic.count == supported.count ? .automatic : .mixed }
         let observed = supported.compactMap { devicePreferences[$0.id]?.appearance }
         let unique = Set(observed)
         if unique.count > 1 { return .mixed }
@@ -602,6 +673,7 @@ public final class DeviceFleetModel: MenuBarAppModel {
         startsIPC: Bool = true,
         refreshInterval: Duration? = .seconds(10),
         statusRefreshInterval: Duration? = .seconds(1),
+        setupCheckInterval: Duration = .seconds(2),
         initialDevices: [FleetDevice] = [],
         initiallyLoading: Bool = true
     ) {
@@ -609,6 +681,7 @@ public final class DeviceFleetModel: MenuBarAppModel {
         let preferences = Preferences(defaults: defaults)
         let resolvedCoordinator = coordinator ?? Self.makeLiveCoordinator(identity: identity)
         let savedCurrentDeviceID = preferences.string(DeviceFleetKey.currentDeviceID).map(DeviceID.init(rawValue:))
+        Self.bringBackHiddenDevices(in: preferences)
         let removedDeviceIDs = Self.loadRemovedDeviceIDs(from: preferences)
 
         self.identity = identity
@@ -616,6 +689,7 @@ public final class DeviceFleetModel: MenuBarAppModel {
         self.preferences = preferences
         self.refreshInterval = refreshInterval
         self.statusRefreshInterval = statusRefreshInterval
+        self.setupCheckInterval = setupCheckInterval
         self.devices = initialDevices
         self.presentationOrderIDs = initialDevices.sorted(by: Self.devicePresentationPrecedes).map(\.id)
         self.automaticallyRefreshDevices = preferences.bool(DeviceFleetKey.automaticallyRefreshDevices, default: false)
@@ -636,7 +710,9 @@ public final class DeviceFleetModel: MenuBarAppModel {
         self.loginItem = LoginItemController(loginItem: loginItem, identity: identity)
 
         if startsIPC, let liveCoordinator = resolvedCoordinator as? DeviceFleetCoordinator {
-            let server = socketServer ?? FleetSocketServer()
+            let server =
+                socketServer
+                ?? FleetSocketServer(path: identity.supportDirectoryURL.appendingPathComponent("device-fleet.sock"))
             self.socketServer = server
             self.socketHandler = { request in
                 await liveCoordinator.handle(request)
@@ -672,8 +748,10 @@ public final class DeviceFleetModel: MenuBarAppModel {
                 guard let snapshot = try? await self.coordinator.snapshotDevices() else { continue }
                 guard self.hasStarted, !Task.isCancelled else { return }
                 self.applyDevices(snapshot)
+                await self.loadDeviceActions()
             }
         }
+        await loadDeviceActions()
         await refreshNow()
         configureAutomaticRefresh()
     }
@@ -688,6 +766,7 @@ public final class DeviceFleetModel: MenuBarAppModel {
         statusTask = nil
         flowDismissTask?.cancel()
         flowDismissTask = nil
+        endFlowTasks()
         socketServer?.stop()
         let coordinator = coordinator
         let cleanupFinished = DispatchSemaphore(value: 0)
@@ -718,7 +797,9 @@ public final class DeviceFleetModel: MenuBarAppModel {
         do {
             _ = try await coordinator.discover()
             applyDevices(try await coordinator.snapshotDevices(), reorder: reorder)
-            clearError()
+            dismissedError = nil
+            // A refresh nobody asked for mustn't take away an error they're reading.
+            if reorder || errorPresentation?.title == DeviceFleetErrorPresentation.refreshTitle { clearError() }
         } catch let discoveryError {
             do {
                 applyDevices(try await coordinator.snapshotDevices())
@@ -726,7 +807,9 @@ public final class DeviceFleetModel: MenuBarAppModel {
                 // Preserve the last useful inventory when both discovery and
                 // inventory loading fail.
             }
-            setError(discoveryError, activity: "Refreshing devices")
+            let failure = DeviceFleetErrorPresentation.make(error: discoveryError, activity: "Refreshing devices")
+            // Nor should it cover an error with its own, or bring back one they closed.
+            if reorder || errorPresentation == nil && failure != dismissedError { setError(failure) }
         }
     }
 
@@ -738,14 +821,7 @@ public final class DeviceFleetModel: MenuBarAppModel {
         guard presentationOrderedDevices.contains(where: { $0.id == deviceID }) else { return }
         focusedDeviceID = deviceID
         switch mode {
-        case .click:
-            if selectedDeviceIDs.contains(deviceID) {
-                selectedDeviceIDs.remove(deviceID)
-            } else {
-                selectedDeviceIDs = [deviceID]
-            }
-            selectionAnchorDeviceID = deviceID
-        case .exclusive:
+        case .click, .exclusive:
             selectedDeviceIDs = [deviceID]
             selectionAnchorDeviceID = deviceID
         case .toggle:
@@ -957,12 +1033,206 @@ public final class DeviceFleetModel: MenuBarAppModel {
         addFlowGeneration &+= 1
         flowDismissTask?.cancel()
         flowDismissTask = nil
+        endFlowTasks()
         activeFlow = nil
         addSelectedDeviceType = nil
         addSelectedDeviceID = nil
         androidWirelessCandidates = []
         selectedAndroidWirelessCandidateID = nil
         clearError()
+    }
+
+    // MARK: Setup
+
+    /// Shows what a device needs next and keeps looking until it has it.
+    public func beginSetup(_ deviceID: DeviceID) {
+        guard !isWorking, let device = devices.first(where: { $0.id == deviceID }) else { return }
+        flowDismissTask?.cancel()
+        flowDismissTask = nil
+        endFlowTasks()
+        clearError()
+        setupChecklist = DeviceSetupChecklist(device: device)
+        activeFlow = .setup(deviceID)
+        setupTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.activeFlow == .setup(deviceID) else { return }
+                if !self.isWorking { await self.checkSetup(deviceID) }
+                do { try await Task.sleep(for: self.setupCheckInterval) } catch { return }
+            }
+        }
+    }
+
+    private func checkSetup(_ deviceID: DeviceID) async {
+        guard let checklist = try? await coordinator.continueSetup(deviceID: deviceID),
+            activeFlow == .setup(deviceID)
+        else { return }
+        if setupChecklist != checklist { setupChecklist = checklist }
+        if let latest = try? await coordinator.snapshotDevices() { applyDevices(latest) }
+        // Someone who opens setup to get a device going doesn't have to pick it afterwards.
+        if checklist.isSetUp, selectedDeviceIDs.isEmpty { chooseDevice(deviceID) }
+    }
+
+    /// Starts full control, or tries again after something was fixed.
+    public func performSetupAction() async {
+        guard case let .setup(deviceID) = activeFlow, let checklist = setupChecklist, checklist.action != nil else {
+            return
+        }
+        let previousFault = checklist.issue?.macFault
+        await startAutomation(deviceID: deviceID)
+        // The checklist says what went wrong, so the banner would only repeat it.
+        clearError()
+        guard activeFlow == .setup(deviceID), let device = devices.first(where: { $0.id == deviceID }) else { return }
+        setupChecklist = DeviceSetupChecklist(device: device)
+        // Trying again didn't fix it, so show the exact words.
+        if device.automationIssue != nil, previousFault != nil { showsSetupDetails = true }
+        // Fleet has now looked for Node everywhere twice. Installing it is the only fix left.
+        if let fault = device.automationIssue?.macFault, fault == previousFault,
+            fault == .nodeMissing || fault == .nodeTooOld, let page = URL(string: "https://nodejs.org/en/download")
+        {
+            NSWorkspace.shared.open(page)
+        }
+    }
+
+    private func endFlowTasks() {
+        setupTask?.cancel()
+        setupTask = nil
+        appsTask?.cancel()
+        appsTask = nil
+        setupChecklist = nil
+        showsSetupDetails = false
+        appChoices = []
+        isLoadingApps = false
+        selectedAppIdentifier = nil
+        otherActionDeviceIDs = []
+        appSearchText = ""
+    }
+
+    // MARK: Actions people make
+
+    public func actions(for deviceID: DeviceID) -> [DeviceAction] {
+        deviceActions.filter { $0.deviceID == deviceID }
+    }
+
+    private func loadDeviceActions() async {
+        guard let latest = try? await coordinator.actions(deviceID: nil), latest != deviceActions else { return }
+        deviceActions = latest
+    }
+
+    public func beginCreateAction(_ deviceID: DeviceID) {
+        guard !isWorking, let device = devices.first(where: { $0.id == deviceID }), device.setupStage == .ready,
+            !device.lacksDeveloperFiles
+        else { return }
+        flowDismissTask?.cancel()
+        flowDismissTask = nil
+        endFlowTasks()
+        clearError()
+        activeFlow = .createAction(deviceID)
+        loadAppChoices(deviceID)
+    }
+
+    public func reloadAppChoices() {
+        guard case let .createAction(deviceID) = activeFlow else { return }
+        clearError()
+        loadAppChoices(deviceID)
+    }
+
+    private func loadAppChoices(_ deviceID: DeviceID) {
+        appsTask?.cancel()
+        isLoadingApps = true
+        appsTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                // The quick answer first, then the same list with every name read properly.
+                for readingNames in [false, true] {
+                    let apps = try await self.coordinator.installedApps(
+                        deviceID: deviceID, readingNames: readingNames)
+                    guard !Task.isCancelled, self.activeFlow == .createAction(deviceID) else { return }
+                    self.appChoices = apps
+                    if apps.allSatisfy(\.hasProperName) { break }
+                }
+            } catch {
+                guard !Task.isCancelled, self.activeFlow == .createAction(deviceID) else { return }
+                self.setError(error, activity: "Listing apps")
+            }
+            self.isLoadingApps = false
+        }
+    }
+
+    public var filteredAppChoices: [InstalledApp] {
+        let search = appSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !search.isEmpty else { return appChoices }
+        return appChoices.filter {
+            $0.name.localizedStandardContains(search) || $0.identifier.localizedStandardContains(search)
+        }
+    }
+
+    public func selectApp(_ identifier: String) { selectedAppIdentifier = identifier }
+
+    /// Other set-up devices on the same platform, which could have the same app.
+    public var otherActionDevices: [FleetDevice] {
+        guard case let .createAction(deviceID) = activeFlow,
+            let device = devices.first(where: { $0.id == deviceID })
+        else { return [] }
+        return presentationOrderedDevices.filter {
+            $0.id != deviceID && $0.platform == device.platform && $0.isEnrolled && !$0.lacksDeveloperFiles
+        }
+    }
+
+    public func setAlsoAdd(_ isOn: Bool, to deviceID: DeviceID) {
+        if isOn { otherActionDeviceIDs.insert(deviceID) } else { otherActionDeviceIDs.remove(deviceID) }
+    }
+
+    public func saveNewAction() async {
+        guard case let .createAction(deviceID) = activeFlow,
+            let app = appChoices.first(where: { $0.identifier == selectedAppIdentifier })
+        else { return }
+        let targets = [deviceID] + otherActionDevices.map(\.id).filter(otherActionDeviceIDs.contains)
+        guard
+            await performModelChange(
+                "Adding the action",
+                operation: {
+                    for target in targets {
+                        _ = try await coordinator.addAction(
+                            deviceID: target, appIdentifier: app.identifier, appName: app.name)
+                    }
+                    return true
+                }) == true
+        else { return }
+        await loadDeviceActions()
+        cancelMenuFlow()
+    }
+
+    public func removeDeviceAction(_ action: DeviceAction) async {
+        guard
+            await performModelChange(
+                "Removing the action",
+                operation: {
+                    try await coordinator.removeAction(id: action.id)
+                    return true
+                }) == true
+        else { return }
+        await loadDeviceActions()
+    }
+
+    public func runDeviceAction(_ action: DeviceAction) async {
+        _ = await submit(action.command, to: [action.deviceID], activity: "Opening \(action.appName)")
+        if lastOutcomes[action.deviceID]?.status == .succeeded {
+            showOutcome("Opened \(action.appName)", for: action.deviceID)
+        }
+    }
+
+    private func showOutcome(_ text: String, for deviceID: DeviceID) {
+        recentOutcomes[deviceID] = text
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(6))
+            guard let self, self.recentOutcomes[deviceID] == text else { return }
+            self.recentOutcomes[deviceID] = nil
+        }
+    }
+
+    /// The one line under a device's name.
+    public func line(for device: FleetDevice) -> String {
+        recentOutcomes[device.id] ?? device.shortStatus
     }
 
     public func beginRenameDevice(_ deviceID: DeviceID) {
@@ -1119,7 +1389,7 @@ public final class DeviceFleetModel: MenuBarAppModel {
 
     public func canStartAutomation(deviceID: DeviceID) -> Bool {
         guard let device = devices.first(where: { $0.id == deviceID }) else { return false }
-        return isReadyForBasicActions(device) && !device.isAutomationReady && !isWorking
+        return isReadyForBasicActions(device) && !device.isOlderApple && !device.isAutomationReady && !isWorking
     }
 
     public func canStopAutomation(deviceID: DeviceID) -> Bool {
@@ -1401,6 +1671,43 @@ public final class DeviceFleetModel: MenuBarAppModel {
                 FleetJob(
                     request: request, status: .completed, results: results, createdAt: previewDate,
                     finishedAt: previewDate))
+        case .simpleList, .simpleListAway:
+            model.usePreviewFleet()
+            if let device = model.devices.first { model.chooseDevice(device.id) }
+        case .setupUnlock, .setupDeveloperMode, .setupMacFault:
+            model.usePreviewFleet()
+            let name = state == .setupMacFault ? "demoduo" : "demophone 14pro"
+            guard var device = model.devices.first(where: { $0.name == name }) else { break }
+            if state == .setupDeveloperMode {
+                device.liveState = DeviceLiveState(
+                    checkedAt: previewDate, isHere: true, isLocked: false, isDeveloperModeOn: false)
+            }
+            if state == .setupMacFault {
+                device.automationIssue = AutomationIssue(
+                    DeviceFleetError.macFault(.nodeMissing, detail: "env: node: No such file or directory"))
+            }
+            model.activeFlow = .setup(device.id)
+            model.setupChecklist = DeviceSetupChecklist(device: device)
+        case .olderPhone, .olderPhoneSetup, .olderPhoneTrust:
+            model.usePreviewFleet()
+            var phone = previewOlderPhone
+            if state == .olderPhoneTrust {
+                phone.isPaired = false
+                phone.isEnrolled = false
+            }
+            phone.recomputeReadiness()
+            model.devices.append(phone)
+            model.presentationOrderIDs.append(phone.id)
+            model.chooseDevice(phone.id)
+            guard state != .olderPhone else { break }
+            model.activeFlow = .setup(phone.id)
+            model.setupChecklist = DeviceSetupChecklist(device: phone)
+        case .createAction:
+            model.usePreviewFleet()
+            guard let device = model.devices.first(where: { $0.name == "Google Pixel 3a" }) else { break }
+            model.activeFlow = .createAction(device.id)
+            model.appChoices = previewApps
+            model.selectedAppIdentifier = previewApps.first?.identifier
         case .addDevice:
             model.activeFlow = .addType
             model.addSelectedDeviceType = .iPhone
@@ -1444,7 +1751,7 @@ public final class DeviceFleetModel: MenuBarAppModel {
                     activity: "Checking automation on \(model.devices[index].name)"
                 )
             }
-        case .diagnostics:
+        case .error:
             if let device = fixtures.first(where: { $0.name == "Galaxy S22" }) {
                 model.focusedDeviceID = device.id
                 model.setError(
@@ -1505,6 +1812,17 @@ public final class DeviceFleetModel: MenuBarAppModel {
     }
 
     // MARK: Private
+
+    private func usePreviewFleet() {
+        usesCompactDevicePresentation = false
+        devices = previewFleet
+        presentationOrderIDs = previewFleet.sorted(by: Self.devicePresentationPrecedes).map(\.id)
+        deviceActions = [
+            DeviceAction(
+                deviceID: previewFleet[0].id, appIdentifier: "org.example.review.storagebattery",
+                appName: "Storage battery")
+        ]
+    }
 
     private var artifactPlatform: DevicePlatform? {
         switch URL(fileURLWithPath: artifactPath).pathExtension.lowercased() {
@@ -1724,7 +2042,7 @@ public final class DeviceFleetModel: MenuBarAppModel {
         isWorking = true
         currentActivity =
             preparationTargets.isEmpty
-            ? activity : "Starting automation. Unlock the device and enter its passcode there if prompted."
+            ? activity : "Starting full control. This takes a minute or two"
         clearError()
         defer {
             isWorking = false
@@ -1811,7 +2129,7 @@ public final class DeviceFleetModel: MenuBarAppModel {
                 } else {
                     setError(
                         rawMessage: failures.first?.errorMessage ?? "The job failed",
-                        code: "job_failed",
+                        code: failures.first?.errorCode ?? "job_failed",
                         activity: job.request.command.activityDescription
                     )
                 }
@@ -1840,9 +2158,6 @@ public final class DeviceFleetModel: MenuBarAppModel {
     private func setError(_ presentation: DeviceFleetErrorPresentation) {
         errorPresentation = presentation
         errorMessage = presentation.message
-        if let report = presentation.diagnosticsReport {
-            lastDiagnosticsReport = report
-        }
     }
 
     private func clearError() {
@@ -2010,7 +2325,6 @@ public final class DeviceFleetModel: MenuBarAppModel {
             let presentation = DeviceFleetErrorPresentation.make(error: error, activity: "Agent connection")
             agentConnectionPresentation = presentation
             agentConnectionError = presentation.title
-            lastDiagnosticsReport = presentation.diagnosticsReport
         }
     }
 
@@ -2072,25 +2386,42 @@ public final class DeviceFleetModel: MenuBarAppModel {
         let sessions = AppiumSessionStore()
         let appium = AppiumClient(sessions: sessions)
         let automationManager = AutomationRuntimeLocator.locate().map {
-            AppiumSessionManager(runtime: $0, store: sessions)
+            AppiumSessionManager(
+                runtime: $0, store: sessions, nodeLocator: NodeRuntimeLocator(), usbmux: SystemUsbmuxDeviceList())
         }
         let inventory = DeviceInventoryStore(
             fileURL: identity.supportDirectoryURL.appendingPathComponent("inventory.json")
         )
+        let older = OlderApplePhones(developerFiles: .onThisMac(supportDirectory: identity.supportDirectoryURL))
         let discovery = CompositeDeviceDiscovery(sources: [
-            AppleDeviceDiscovery(),
+            AppleDeviceDiscovery(older: older),
             AndroidDeviceDiscovery(adbURL: adbURL),
         ])
         return DeviceFleetCoordinator(
             inventory: inventory,
             discovery: discovery,
             adapters: [
-                AppleDeviceAdapter(appium: appium),
+                AppleDeviceAdapter(appium: appium, older: older),
                 AndroidDeviceAdapter(appium: appium, adbURL: adbURL),
             ],
             automationManager: automationManager,
             androidWirelessBrowser: DNSSDAndroidWirelessBrowser(),
-            androidWirelessConnector: ADBAndroidWirelessConnector(adbURL: adbURL)
+            androidWirelessConnector: ADBAndroidWirelessConnector(adbURL: adbURL),
+            services: DeviceFleetServices(
+                stateProbe: CompositeDeviceStateProbe([
+                    AppleDeviceStateProbe(appium: appium),
+                    older,
+                    AndroidDeviceStateProbe(adbURL: adbURL),
+                ]),
+                appListers: [
+                    .apple: AppleInstalledAppLister(older: older),
+                    .android: AndroidInstalledAppLister(
+                        adbURL: adbURL,
+                        cacheURL: identity.supportDirectoryURL.appendingPathComponent("app-names.json")),
+                ],
+                actionStore: DeviceActionStore(
+                    fileURL: identity.supportDirectoryURL.appendingPathComponent("actions.json"))
+            )
         )
     }
 
@@ -2167,6 +2498,22 @@ public final class DeviceFleetModel: MenuBarAppModel {
         return values
     }
 
+    /// Devices used to be hidden to get them out of the way. They have a place
+    /// under Away now, so real ones come back, once. Old network addresses that
+    /// only duplicate a phone stay hidden, and removing a device still works.
+    private static func bringBackHiddenDevices(in preferences: Preferences) {
+        guard preferences.string(DeviceFleetKey.removedDeviceIDsBeforeReturn) == nil else { return }
+        let hidden = preferences.string(DeviceFleetKey.removedDeviceIDs) ?? "[]"
+        preferences.set(hidden, for: DeviceFleetKey.removedDeviceIDsBeforeReturn)
+        let kept = loadRemovedDeviceIDs(from: preferences).filter {
+            $0.hasPrefix("android:") && ($0.dropFirst(8).contains(":") || $0.hasPrefix("android:adb-"))
+        }
+        guard let data = try? JSONEncoder().encode(kept.sorted()),
+            let encoded = String(data: data, encoding: .utf8)
+        else { return }
+        preferences.set(encoded, for: DeviceFleetKey.removedDeviceIDs)
+    }
+
     private static func loadRemovedDeviceIDs(from preferences: Preferences) -> Set<String> {
         guard
             let encoded = preferences.string(DeviceFleetKey.removedDeviceIDs),
@@ -2196,8 +2543,8 @@ public final class DeviceFleetModel: MenuBarAppModel {
         clearError()
         let message =
             automationReady
-            ? "\(device.name) is enrolled and ready for automation."
-            : "\(device.name) is enrolled. Choose Automate from its device menu when needed."
+            ? "Everything works on \(device.name), including tapping and typing."
+            : "You can open apps and links on \(device.name) and take screenshots now."
         activeFlow = .addDone(message)
         scheduleFlowDismissal()
     }
@@ -2409,6 +2756,54 @@ private let previewDevices: [FleetDevice] = [
         isAutomationReady: true,
         isEnrolled: true
     ),
+]
+
+private let previewApps = [
+    InstalledApp(identifier: "org.example.review.storagebattery", name: "Storage battery", isOwnBuild: true),
+    InstalledApp(identifier: "com.google.android.calculator", name: "Calculator"),
+    InstalledApp(identifier: "com.android.chrome", name: "Chrome"),
+    InstalledApp(identifier: "com.google.android.apps.maps", name: "Maps"),
+]
+
+private func previewFleetDevice(
+    _ name: String, platform: DevicePlatform = .apple, formFactor: DeviceFormFactor = .phone, isHere: Bool = true,
+    isPaired: Bool = true, isEnrolled: Bool = true, lastConnection: Date? = previewDate,
+    liveState: DeviceLiveState? = nil, activeOwner: String? = nil
+) -> FleetDevice {
+    var device = FleetDevice(
+        id: DeviceID(platform: platform, nativeIdentifier: "preview-\(name)"), nativeIdentifier: "preview-\(name)",
+        name: name, model: name, platform: platform, formFactor: formFactor, osVersion: "27.3",
+        connections: isHere ? [.wifi] : [], capabilities: FleetDevice.baselineCapabilities(for: platform),
+        lastSeen: lastConnection, lastConnection: lastConnection, isPaired: isPaired,
+        isDeveloperModeEnabled: liveState?.hidesDetailsUntilUnlocked != true, isEnrolled: isEnrolled,
+        liveState: liveState, activeOwner: activeOwner)
+    device.recomputeReadiness()
+    if activeOwner != nil { device.readiness = .interacting }
+    return device
+}
+
+private let previewOlderPhone = FleetDevice(
+    id: DeviceID(rawValue: "apple:preview-5c"), nativeIdentifier: "preview-5c", name: "demophone 5c",
+    model: "iPhone 5c", platform: .apple, formFactor: .phone, osVersion: "10.3.3", connections: [.usb],
+    capabilities: [.installApp], lastSeen: previewDate, lastConnection: previewDate, isPaired: true,
+    isDeveloperModeEnabled: true, isEnrolled: true,
+    liveState: DeviceLiveState(
+        checkedAt: previewDate, isHere: true, isLocked: false, isDeveloperModeOn: true, batteryLevel: 83))
+
+/// The same mix of devices as in "Fleet audit and suggested changes".
+private let previewFleet: [FleetDevice] = [
+    previewFleetDevice("demoduo"),
+    previewFleetDevice("Google Pixel 3a", platform: .android, activeOwner: "the battery test"),
+    previewFleetDevice("Google Pixel 5", platform: .android),
+    previewFleetDevice(
+        "demophone 14pro", isEnrolled: false,
+        liveState: DeviceLiveState(
+            checkedAt: previewDate, isHere: true, isLocked: true, hidesDetailsUntilUnlocked: true)),
+    previewFleetDevice(
+        "demopro", formFactor: .tablet, isHere: false, isEnrolled: false,
+        lastConnection: Date(timeIntervalSince1970: 1_792_380_540)),
+    previewFleetDevice(
+        "demomini", formFactor: .tablet, isHere: false, isPaired: false, isEnrolled: false, lastConnection: nil),
 ]
 
 private actor PreviewCoordinator: DeviceFleetCoordinating {

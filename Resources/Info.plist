@@ -31,7 +31,7 @@
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Fleet looks for Android devices available for wireless debugging on your local network.</string>
+	<string>Fleet reaches the phones and tablets you add over your local network, so they work without a cable.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_adb-tls-connect._tcp</string>

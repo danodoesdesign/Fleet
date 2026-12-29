@@ -18,6 +18,12 @@ public enum FleetWireRequest: Codable, Equatable, Sendable {
     case submitJob(FleetJobRequest)
     case jobStatus(UUID)
     case cancelJob(UUID)
+    case setupChecklist(deviceID: DeviceID)
+    case installedApps(deviceID: DeviceID, readingNames: Bool)
+    case listActions(deviceID: DeviceID?)
+    case addAction(deviceID: DeviceID, appIdentifier: String, appName: String)
+    case removeAction(UUID)
+    case runAction(id: UUID, owner: String, leases: [LeaseReference])
 }
 
 public struct FleetWireError: Codable, Equatable, Error, Sendable {
@@ -42,6 +48,10 @@ public enum FleetWireResponse: Codable, Equatable, Sendable {
     case job(FleetJob)
     case accepted
     case error(FleetWireError)
+    case checklist(DeviceSetupChecklist)
+    case apps([InstalledApp])
+    case actions([DeviceAction])
+    case action(DeviceAction)
 }
 
 public extension DeviceFleetCoordinator {
@@ -49,6 +59,7 @@ public extension DeviceFleetCoordinator {
         do {
             switch request {
             case .listDevices:
+                await refreshStates()
                 return .devices(try await devices())
             case .discover:
                 return .devices(try await discover())
@@ -86,6 +97,20 @@ public extension DeviceFleetCoordinator {
             case let .cancelJob(id):
                 try cancelJob(id: id)
                 return .job(try job(id: id))
+            case let .setupChecklist(deviceID):
+                return .checklist(try await setupChecklist(deviceID: deviceID))
+            case let .installedApps(deviceID, readingNames):
+                return .apps(try await installedApps(deviceID: deviceID, readingNames: readingNames))
+            case let .listActions(deviceID):
+                return .actions(try await actions(deviceID: deviceID))
+            case let .addAction(deviceID, appIdentifier, appName):
+                return .action(
+                    try await addAction(deviceID: deviceID, appIdentifier: appIdentifier, appName: appName))
+            case let .removeAction(id):
+                try await removeAction(id: id)
+                return .accepted
+            case let .runAction(id, owner, leases):
+                return .job(try await runAction(id: id, owner: owner, leases: leases))
             }
         } catch {
             return .error(FleetWireError(error))

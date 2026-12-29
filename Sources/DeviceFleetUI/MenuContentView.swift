@@ -14,7 +14,14 @@ extension MenuTheme.Metrics {
     static let fleetURLSubmitSize: CGFloat = 26
     static let fleetLevelStep: Double = 10
     static let fleetLevelMidpoint: Double = 50
-    static let fleetSettingsMaximumHeight: CGFloat = 360
+    /// Room under the header for the longest setup step, for when the menu
+    /// itself is shorter.
+    static let fleetSetupMinimumHeight: CGFloat = 318
+    static let fleetSetupButtonWidth: CGFloat = 62
+    static let fleetSetupFooterHeight: CGFloat = 28
+    static let fleetAppTileSize: CGFloat = 20
+    static let fleetAppListHeight: CGFloat = 230
+    static let fleetAwayOpacity: Double = 0.6
 }
 
 private extension MenuTheme.Palette {
@@ -26,54 +33,80 @@ private extension MenuTheme.Palette {
 public struct MenuContentView: View {
     @Bindable private var model: DeviceFleetModel
     private let previewState: DeviceFleetPreviewState?
-    @State private var expandedSetupDeviceID: DeviceID?
     @ScaledMetric(relativeTo: .body) private var compactStripHeight: CGFloat = 88
+    // Kept here, so a section is still open when a flow gives the menu back.
+    @State private var isSettingsOpen: Bool
+    @State private var isAwayOpen: Bool
 
     public init(model: DeviceFleetModel, previewState: DeviceFleetPreviewState? = nil) {
         self.model = model
         self.previewState = previewState
-        _expandedSetupDeviceID = State(
-            initialValue: previewState?.setupExpanded == true ? model.focusedDeviceID : nil
-        )
+        _isSettingsOpen = State(initialValue: previewState?.settingsExpanded ?? false)
+        _isAwayOpen = State(initialValue: previewState?.awayExpanded ?? false)
     }
 
     public var body: some View {
-        MenuPanel {
+        // Flows keep the menu's height, so the window doesn't resize under the
+        // pointer on the way in or out.
+        MenuPanel(keepsHeightDuringTakeover: true) {
             header
         } hero: {
             fleetHero
         } sections: {
-            primaryActions
-            settings
+            if model.hasSelectedDevices { selectionSection }
         } footer: {
-            MenuFooterView(
-                appName: model.identity.name,
-                onRefresh: { model.refresh() },
-                onQuit: { model.quit() }
-            )
+            VStack(spacing: 0) {
+                settings
+                MenuFooterView(
+                    appName: model.identity.name,
+                    onRefresh: { model.refresh() },
+                    onQuit: { model.quit() }
+                )
+            }
         } takeover: {
             flowTakeover
+            if model.activeFlow != nil, model.setupChecklist == nil, model.errorMessage != nil,
+                let words = model.exactErrorWords
+            {
+                MenuErrorDetails(words)
+            }
+        }
+        .onChange(of: model.awayDevices.isEmpty) { _, isEmpty in
+            // Don't spring open again when a device next goes away.
+            if isEmpty, model.activeFlow == nil { isAwayOpen = false }
+        }
+        .overlay(alignment: .bottom) { errorCard }
+        .animation(MenuTheme.Motion.quick, value: model.shownError)
+    }
+
+    /// Lies over the menu rather than in it, so an error never pushes a button
+    /// away from the pointer.
+    @ViewBuilder
+    private var errorCard: some View {
+        if model.activeFlow == nil, let error = model.shownError {
+            MenuErrorCard(
+                title: error.title, message: error.message, details: error.exactWords, dismiss: model.dismissError
+            )
+            .id(error)
+            .padding(MenuTheme.Metrics.verticalInset)
+            .transition(.opacity)
         }
     }
 
     private var header: some View {
         MenuHeaderView(
             title: model.identity.name,
-            status: model.statusText,
+            // One line, whatever it says: a second would move everything below.
+            status: model.activeFlow == nil ? model.currentActivity ?? model.statusText : model.statusText,
             isError: false,
             isBusy: model.isRefreshing || model.isWorking,
-            busyText: model.currentActivity ?? (model.isRefreshing ? "Refreshing" : nil),
             busyAccessibilityLabel: model.currentActivity ?? "Refreshing Fleet"
         )
+        .lineLimit(1)
     }
 
     private var fleetHero: some View {
         VStack(alignment: .leading, spacing: MenuTheme.Metrics.sectionSpacing) {
-            if model.activeFlow == nil, let errorMessage = model.errorMessage {
-                MenuNote(errorMessage, style: .error)
-                    .padding(.horizontal, MenuTheme.Metrics.rowHorizontalPadding)
-            }
-
             if model.isLoading {
                 HStack(spacing: MenuTheme.Metrics.sectionSpacing) {
                     ProgressView()
@@ -103,34 +136,47 @@ public struct MenuContentView: View {
                     compactDeviceStrip
                 } else {
                     VStack(spacing: 0) {
-                        ForEach(model.presentationItems) { item in
-                            switch item {
-                            case let .device(device):
-                                DeviceFleetRow(
-                                    device: device,
-                                    iconSymbol: model.iconSymbol(for: device),
-                                    iconOverrideTitle: model.iconOverrideTitle(for: device.id),
-                                    isSelected: model.isDeviceSelected(device.id),
-                                    isFocused: model.currentTargetDeviceID == device.id,
-                                    outcome: model.lastOutcome(for: device.id),
-                                    action: { choose(device) }
-                                )
-                                .contextMenu { deviceContextMenu(for: device) }
-                            case .addDevice:
-                                AddFleetDeviceRow(action: model.beginAddDeviceFlow)
-                            }
+                        ForEach(model.hereDevices) { fleetRow(for: $0) }
+                    }
+                    .padding(.horizontal, -MenuTheme.Metrics.rowHorizontalPadding)
+                }
+
+                if !model.awayDevices.isEmpty {
+                    MenuAccordion(
+                        title: "Away (\(model.awayDevices.count))",
+                        isExpanded: $isAwayOpen
+                    ) {
+                        VStack(spacing: 0) {
+                            ForEach(model.awayDevices) { fleetRow(for: $0) }
                         }
                     }
+                    .padding(.horizontal, -MenuTheme.Metrics.rowHorizontalPadding)
+                }
+
+                if !model.usesCompactDevicePresentation {
+                    AddFleetDeviceRow(action: model.beginAddDeviceFlow)
+                        .padding(.horizontal, -MenuTheme.Metrics.rowHorizontalPadding)
                 }
             }
-
-            if let setupDevice {
-                inlineSetup(for: setupDevice)
-                    .transition(MenuTheme.Motion.trayTransition(anchor: setupTrayAnchor(for: setupDevice.id)))
-            }
         }
-        .animation(MenuTheme.Motion.reveal, value: expandedSetupDeviceID)
-        .animation(MenuTheme.Motion.reveal, value: setupDevice?.readiness)
+    }
+
+    private func fleetRow(for device: FleetDevice) -> some View {
+        DeviceFleetRow(
+            device: device,
+            line: model.line(for: device),
+            iconSymbol: model.iconSymbol(for: device),
+            accessibilitySummary: device.accessibilitySummary(
+                isSelected: model.isDeviceSelected(device.id),
+                isFocused: model.currentTargetDeviceID == device.id,
+                outcome: model.lastOutcome(for: device.id),
+                iconOverrideTitle: model.iconOverrideTitle(for: device.id)
+            ),
+            isSelected: model.isDeviceSelected(device.id),
+            action: { device.isAway ? model.beginSetup(device.id) : choose(device) },
+            fix: { model.beginSetup(device.id) }
+        )
+        .contextMenu { deviceContextMenu(for: device) }
     }
 
     private var compactDeviceStrip: some View {
@@ -160,7 +206,8 @@ public struct MenuContentView: View {
                 .padding(.horizontal, MenuTheme.Metrics.rowHorizontalPadding)
                 .padding(.vertical, MenuTheme.Metrics.moduleRowVerticalPadding)
             }
-            .scrollIndicators(.hidden)
+            // `.hidden` still shows the bar when a mouse is connected.
+            .scrollIndicators(.never)
             .frame(height: compactStripHeight)
             .onAppear { scrollToCurrentDevice(using: proxy, animated: false) }
             .onChange(of: model.currentTargetDeviceID) {
@@ -181,14 +228,6 @@ public struct MenuContentView: View {
         }
     }
 
-    private var setupDevice: FleetDevice? {
-        guard let expandedSetupDeviceID,
-            let device = model.devices.first(where: { $0.id == expandedSetupDeviceID }),
-            device.showsInlineSetup
-        else { return nil }
-        return device
-    }
-
     private func choose(_ device: FleetDevice) {
         let modifiers = NSApp.currentEvent?.modifierFlags ?? []
         let mode: DeviceSelectionMode =
@@ -201,210 +240,386 @@ public struct MenuContentView: View {
             }
         withAnimation(MenuTheme.Motion.reveal) {
             model.chooseDevice(device.id, mode: mode)
-            if device.showsInlineSetup {
-                expandedSetupDeviceID = expandedSetupDeviceID == device.id ? nil : device.id
-            } else {
-                expandedSetupDeviceID = nil
-            }
         }
     }
 
-    private func setupTrayAnchor(for deviceID: DeviceID) -> UnitPoint {
-        let ordered = model.presentationOrderedDevices
-        guard let index = ordered.firstIndex(where: { $0.id == deviceID }), !ordered.isEmpty else { return .top }
-        return UnitPoint(x: (Double(index) + 0.5) / Double(ordered.count), y: 0)
-    }
+    // MARK: Actions people make
 
-    private func inlineSetup(for device: FleetDevice) -> some View {
-        GlassPanel {
-            VStack(alignment: .leading, spacing: MenuTheme.Metrics.flowSpacing) {
-                HStack(spacing: MenuTheme.Metrics.fieldSpacing) {
-                    FleetStatusDot(device: device)
-                    Text(inlineSetupTitle(for: device))
-                        .font(MenuTheme.Typography.title)
-                        .foregroundStyle(Color(nsColor: .labelColor))
-                }
-                if let detail = device.presentedStatusDetail {
-                    Text(detail)
-                        .font(MenuTheme.Typography.description)
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if !device.isReachable {
-                    Text(verbatim: "Connect this device, then refresh. It remains the current device.")
-                        .font(MenuTheme.Typography.description)
-                        .foregroundStyle(Color(nsColor: .secondaryLabelColor))
-                        .fixedSize(horizontal: false, vertical: true)
-                } else if !device.isEnrolled {
-                    Button("Enroll device") {
-                        Task { await model.enrollFocusedDevice() }
-                    }
-                    .controlSize(.small)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(setupActionsDisabled(for: device))
-                    .accessibilityHint("Adds this device to the fleet and keeps it as the current device")
+    /// Everything that acts on the picked devices, under one heading.
+    private var selectionSection: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            selectionHeader
+            if model.targetDevices.count == 1, let device = model.targetDevices.first, device.setupStage == .ready {
+                if device.lacksDeveloperFiles {
+                    MenuNote("Opening apps and screenshots need Apple’s developer files for \(device.shortSystemName).")
+                        .padding(.horizontal, MenuTheme.Metrics.rowHorizontalPadding)
                 } else {
-                    Button("Refresh status") { model.refresh() }
-                        .controlSize(.small)
-                        .buttonStyle(.bordered)
+                    ownActions(for: device)
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .accessibilityElement(children: .contain)
-        .accessibilityLabel("Setup for \(device.name)")
-    }
-
-    private func inlineSetupTitle(for device: FleetDevice) -> String {
-        if !device.isEnrolled { return "Set up \(device.name)" }
-        return "Check \(device.name)"
-    }
-
-    private var powerCapabilities: Set<DeviceCapability> {
-        [.lock, .unlock, .restart, .shutdown]
-    }
-
-    private func setupActionsDisabled(for device: FleetDevice) -> Bool {
-        model.isWorking || !device.isReachable || device.readiness == .interacting
-    }
-
-    @ViewBuilder
-    private func deviceActions(_ device: FleetDevice) -> some View {
-        VStack(alignment: .leading, spacing: MenuTheme.Metrics.fleetActionSpacing) {
-            Text(verbatim: "Device controls")
-                .font(MenuTheme.Typography.status)
-                .foregroundStyle(.secondary)
-
-            LazyVGrid(
-                columns: [GridItem(.flexible()), GridItem(.flexible())],
-                spacing: MenuTheme.Metrics.fleetActionSpacing
-            ) {
-                if device.capabilities.contains(.lock) {
-                    deviceActionButton("Lock", systemImage: "lock", command: .lock)
-                }
-                if device.capabilities.contains(.unlock) {
-                    deviceActionButton("Unlock", systemImage: "lock.open", command: .unlock)
-                }
-                if device.capabilities.contains(.restart) {
-                    deviceActionButton("Restart", systemImage: "arrow.clockwise", command: .restart)
-                }
-                if device.capabilities.contains(.shutdown) {
-                    deviceActionButton("Shut down", systemImage: "power", command: .shutdown)
-                }
-            }
-
-            if device.platform == .apple, device.capabilities.contains(.unlock) {
-                MenuNote("A passcode-protected Apple device still needs to be unlocked by a person.")
-            }
+            selectionActions
         }
     }
 
-    private func deviceActionButton(
-        _ title: String,
-        systemImage: String,
-        command: DeviceCommand
-    ) -> some View {
-        Button(title, systemImage: systemImage) {
-            Task { await model.performFocusedAction(command) }
-        }
-        .controlSize(.small)
-        .buttonStyle(.bordered)
-        .disabled(
-            model.focusedDevice.map { setupActionsDisabled(for: $0) || !$0.isEnrolled } ?? true
-        )
-        .frame(maxWidth: .infinity)
-    }
-
-    @ViewBuilder
-    private var primaryActions: some View {
-        if model.hasSelectedDevices {
-            VStack(alignment: .leading, spacing: 0) {
-                if model.actionableTargetCount > 0 {
-                    urlActions
+    /// The same height whatever it says, so a status that changes or a button
+    /// that comes and goes leaves the rows below where they were.
+    private var selectionHeader: some View {
+        let targets = model.targetDevices
+        let device = targets.count == 1 ? targets.first : nil
+        return HStack(spacing: MenuTheme.Metrics.sectionSpacing) {
+            VStack(alignment: .leading, spacing: MenuTheme.Metrics.labelSpacing) {
+                Text(device?.name ?? "\(targets.count) devices")
+                    .font(MenuTheme.Typography.title)
+                // The list already says this beside each device.
+                if model.usesCompactDevicePresentation {
+                    Text(device.map(model.line(for:)) ?? targets.map(\.name).joined(separator: ", "))
+                        .font(MenuTheme.Typography.description)
+                        .foregroundStyle(.secondary)
                 }
-                if model.selectedAppearanceActionVisible {
-                    SelectedAppearanceButtons(
-                        state: model.selectedAppearanceState,
-                        isEnabled: !model.isWorking
-                    ) { appearance in
-                        Task { await model.setSelectedAppearance(appearance) }
-                    }
-                    .padding(.horizontal, MenuTheme.Metrics.rowHorizontalPadding)
-                    .padding(.vertical, MenuTheme.Metrics.rowVerticalPadding)
-                    if let scope = model.selectedActionScope(.setAppearance(.dark)) {
-                        Text(scope)
-                            .font(MenuTheme.Typography.description)
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, MenuTheme.Metrics.rowHorizontalPadding)
-                            .padding(.bottom, MenuTheme.Metrics.rowVerticalPadding)
-                    }
-                }
-                if model.canTakeSelectedScreenshots {
-                    scopedActionButton(
-                        "Save screenshots to Desktop", systemImage: nil, scope: model.screenshotSelectionScope
-                    ) {
-                        Task { await model.takeSelectedScreenshots() }
-                    }
-                    .disabled(model.isWorking)
-                    .help(model.screenshotSelectionNote ?? "Saves a screenshot from each selected device")
-                }
-                selectedActionRow("Lock devices", systemImage: "lock", command: .lock)
-                if model.selectedVolumeActionVisible {
-                    FleetLevelSlider(
-                        title: "Volume", value: model.selectedVolumePercent, summary: model.selectedVolumeSummary,
-                        scope: model.selectedActionScope(.setVolume(percent: 50)), detail: model.selectedVolumeDetail,
-                        minSystemImage: "speaker.wave.1", maxSystemImage: "speaker.wave.3",
-                        isEnabled: !model.isWorking && model.canPerformSelectedAction(.setVolume(percent: 50))
-                    ) { percentage in
-                        Task { await model.commitSelectedVolume(percentage) }
-                    }
-                    .id("volume:" + selectionIdentity)
-                }
-                if model.selectedBrightnessActionVisible {
-                    FleetLevelSlider(
-                        title: "Brightness", value: model.selectedBrightnessPercent,
-                        summary: model.selectedBrightnessSummary,
-                        scope: model.selectedActionScope(.setBrightness(percent: 50)),
-                        detail: model.selectedBrightnessDetail,
-                        minSystemImage: "sun.min", maxSystemImage: "sun.max",
-                        isEnabled: !model.isWorking && model.canPerformSelectedAction(.setBrightness(percent: 50))
-                    ) { percentage in
-                        Task { await model.commitSelectedBrightness(percentage) }
-                    }
-                    .id("brightness:" + selectionIdentity)
-                }
-                if model.canPerformSelectedAction(.readPreferences) {
-                    MenuActionRow("Read device settings", insetToMatchStack: false) {
+            }
+            .lineLimit(1)
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            ZStack(alignment: .trailing) {
+                Button("Fix") {}.hidden()
+                if model.currentJobID != nil {
+                    Button("Cancel") { Task { await model.cancelCurrentJob() } }
+                        .accessibilityLabel("Cancel current action")
+                } else if model.usesCompactDevicePresentation, let device, let title = device.setupButtonTitle {
+                    Button(title) { model.beginSetup(device.id) }
+                        .disabled(model.isWorking)
+                        .accessibilityLabel("\(title) \(device.name)")
+                        .accessibilityHint("Shows the next step for this device")
+                } else if model.canPerformSelectedAction(.readPreferences) {
+                    // Not a row of its own: it arrives with full control, and
+                    // would push the rest of the menu down.
+                    Button("Read device settings", systemImage: "arrow.clockwise") {
                         Task { await model.refreshSelectedDevicePreferences() }
                     }
+                    .labelStyle(.iconOnly)
+                    .buttonStyle(.borderless)
                     .disabled(model.isWorking || model.isRefreshing)
-                    .help("Reads settings from selected devices; selecting a device does not start a read")
+                    .help("Read appearance, text size, volume and brightness")
+                }
+            }
+            .controlSize(.small)
+        }
+        .padding(.horizontal, MenuTheme.Metrics.rowHorizontalPadding)
+        .padding(.vertical, MenuTheme.Metrics.rowVerticalPadding)
+    }
+
+    private func ownActions(for device: FleetDevice) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            ForEach(model.actions(for: device.id)) { action in
+                Button {
+                    Task { await model.runDeviceAction(action) }
+                } label: {
+                    HStack(spacing: MenuTheme.Metrics.sectionSpacing) {
+                        AppTile(name: action.appName, identifier: action.appIdentifier)
+                        Text(action.title).lineLimit(1)
+                    }
+                }
+                .buttonStyle(.menuRow)
+                .disabled(model.isWorking)
+                .contextMenu {
+                    Button(role: .destructive) {
+                        Task { await model.removeDeviceAction(action) }
+                    } label: {
+                        Label("Remove “\(action.title)”", systemImage: "trash")
+                    }
+                }
+                .accessibilityHint("Opens \(action.appName) on \(device.name)")
+                .accessibilityAction(named: "Remove") { Task { await model.removeDeviceAction(action) } }
+            }
+
+            Button {
+                model.beginCreateAction(device.id)
+            } label: {
+                HStack(spacing: MenuTheme.Metrics.sectionSpacing) {
+                    Image(systemName: "plus")
+                        .frame(width: MenuTheme.Metrics.fleetAppTileSize)
+                        .accessibilityHidden(true)
+                    Text("Create your own action")
+                }
+            }
+            .buttonStyle(.menuRow)
+            .disabled(model.isWorking)
+            .accessibilityHint("Choose an app on \(device.name) to open with one click")
+        }
+    }
+
+    private func createActionFlow(device: FleetDevice) -> some View {
+        MenuFlowView(
+            step: MenuFlowStep(
+                title: "Create your own action",
+                instruction: "Choose an app for Fleet to open on \(device.name).",
+                problem: model.errorMessage
+            ),
+            primary: MenuFlowAction(model.errorMessage == nil ? "Add" : "Try again") {
+                if model.errorMessage == nil {
+                    Task { await model.saveNewAction() }
+                } else {
+                    model.reloadAppChoices()
+                }
+            },
+            cancel: model.isWorking ? nil : MenuFlowAction("Cancel", action: model.cancelMenuFlow),
+            isBusy: model.isWorking || (model.errorMessage == nil && model.selectedAppIdentifier == nil)
+        ) {
+            VStack(alignment: .leading, spacing: MenuTheme.Metrics.flowSpacing) {
+                if !model.appChoices.isEmpty {
+                    TextField("Search \(model.appChoices.count) apps on \(device.name)", text: $model.appSearchText)
+                        .textFieldStyle(.roundedBorder)
+                        .accessibilityLabel("Search apps on \(device.name)")
+                    appChoiceList
+                }
+                if model.isLoadingApps {
+                    HStack(spacing: MenuTheme.Metrics.sectionSpacing) {
+                        ProgressView().controlSize(.small)
+                        Text(model.appChoices.isEmpty ? "Reading the list of apps…" : "Reading the apps’ names…")
+                            .font(MenuTheme.Typography.description)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+                ForEach(model.otherActionDevices) { other in
+                    Toggle(
+                        "Also add to \(other.name)",
+                        isOn: Binding(
+                            get: { model.otherActionDeviceIDs.contains(other.id) },
+                            set: { model.setAlsoAdd($0, to: other.id) }
+                        )
+                    )
+                    .toggleStyle(.checkbox)
                 }
             }
         }
+    }
+
+    private var appChoiceList: some View {
+        let apps = model.filteredAppChoices
+        return ScrollView(.vertical) {
+            LazyVStack(alignment: .leading, spacing: 0) {
+                appChoiceSection("Your own apps", apps: apps.filter(\.isOwnBuild))
+                appChoiceSection(
+                    apps.contains(where: \.isOwnBuild) ? "Everything else" : "Apps",
+                    apps: apps.filter { !$0.isOwnBuild })
+                if apps.isEmpty { MenuNote("No app matches that search.") }
+            }
+        }
+        .frame(height: MenuTheme.Metrics.fleetAppListHeight)
     }
 
     @ViewBuilder
-    private func selectedActionRow(_ title: String, systemImage: String, command: DeviceCommand) -> some View {
-        if model.canPerformSelectedAction(command) {
-            scopedActionButton(title, systemImage: systemImage, scope: model.selectedActionScope(command)) {
-                Task { await model.performSelectedAction(command) }
+    private func appChoiceSection(_ title: String, apps: [InstalledApp]) -> some View {
+        if !apps.isEmpty {
+            Text(title)
+                .font(MenuTheme.Typography.description)
+                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                .padding(.vertical, MenuTheme.Metrics.rowVerticalPadding)
+                .accessibilityAddTraits(.isHeader)
+            ForEach(apps) { app in
+                AppChoiceRow(app: app, isSelected: model.selectedAppIdentifier == app.identifier) {
+                    model.selectApp(app.identifier)
+                }
             }
-            .disabled(model.isWorking)
-            .help(model.selectedActionNote(command) ?? title)
         }
     }
 
-    private func scopedActionButton(
-        _ title: String, systemImage: String?, scope: String?, action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            VStack(alignment: .leading, spacing: MenuTheme.Metrics.labelSpacing) {
-                if let systemImage {
-                    Label(title, systemImage: systemImage)
-                } else {
-                    Text(title)
+    // MARK: Setup checklist
+
+    /// A page of fixed size. The title, steps and buttons each keep their place,
+    /// and only the words between the steps and the buttons vary in length.
+    private func setupFlow(_ checklist: DeviceSetupChecklist) -> some View {
+        let prompt = model.setupPrompt
+        return GlassPanel {
+            VStack(alignment: .leading, spacing: MenuTheme.Metrics.flowSpacing) {
+                Text(
+                    !model.isWorking
+                        ? checklist.title : prompt == nil ? "Starting full control" : "Your turn, on the phone itself"
+                )
+                .font(MenuTheme.Typography.title)
+                .foregroundStyle(Color(nsColor: .labelColor))
+                .lineLimit(1)
+                .minimumScaleFactor(0.8)
+                .accessibilityAddTraits(.isHeader)
+                VStack(alignment: .leading, spacing: MenuTheme.Metrics.sectionSpacing) {
+                    ForEach(checklist.steps) {
+                        MenuStepRow($0.title, progress: $0.state.progress, accessibilityDetail: $0.note)
+                    }
                 }
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: MenuTheme.Metrics.flowSpacing) {
+                        ForEach(setupWords(checklist, prompt: prompt), id: \.self) { paragraph in
+                            Text(LocalizedStringKey(paragraph))
+                                .foregroundStyle(Color(nsColor: .labelColor))
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        if model.showsSetupDetails, !model.isWorking, let detail = checklist.issue?.detail {
+                            Text(detail)
+                                .font(MenuTheme.Typography.description.monospaced())
+                                .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                                .textSelection(.enabled)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .scrollBounceBehavior(.basedOnSize)
+                .frame(maxHeight: .infinity)
+                setupFooter(checklist)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .modifier(SetupPageHeight())
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Setup checklist")
+    }
+
+    private func setupWords(_ checklist: DeviceSetupChecklist, prompt: DevicePrompt?) -> [String] {
+        guard model.isWorking else { return checklist.instructions }
+        return [prompt.map { "\($0.message). It waits for one minute." } ?? "This takes a minute or two."]
+    }
+
+    private func setupFooter(_ checklist: DeviceSetupChecklist) -> some View {
+        HStack(spacing: MenuTheme.Metrics.sectionSpacing) {
+            if model.isWorking {
+                ProgressView().controlSize(.small)
+            } else if let detail = checklist.issue?.detail {
+                Button(model.showsSetupDetails ? "Hide" : "Details") { model.showsSetupDetails.toggle() }
+                    .buttonStyle(.link)
+                    .accessibilityLabel(model.showsSetupDetails ? "Hide details" : "Details")
+                if model.showsSetupDetails { MenuCopyButton(text: detail, accessibilityLabel: "Copy the exact error") }
+            } else if let note = checklist.hint ?? checklist.steps.first(where: { $0.state == .current })?.note,
+                !checklist.isSetUp
+            {
+                Text(note)
+                    .foregroundStyle(Color(nsColor: .secondaryLabelColor))
+                    .lineLimit(2)
+            }
+            Spacer(minLength: 0)
+            // Both buttons stay put while Fleet works, and the last one is
+            // always in the same corner.
+            if checklist.action != nil {
+                Button(action: model.cancelMenuFlow) {
+                    Text("Not now").frame(width: MenuTheme.Metrics.fleetSetupButtonWidth)
+                }
+                .keyboardShortcut(.cancelAction)
+                .disabled(model.isWorking)
+            }
+            if checklist.action == nil, !checklist.isSetUp {
+                lastSetupButton(checklist).buttonStyle(.bordered)
+            } else {
+                lastSetupButton(checklist).buttonStyle(.borderedProminent)
+            }
+        }
+        .font(MenuTheme.Typography.description)
+        .controlSize(.small)
+        .frame(height: MenuTheme.Metrics.fleetSetupFooterHeight)
+    }
+
+    private func lastSetupButton(_ checklist: DeviceSetupChecklist) -> some View {
+        Button {
+            if checklist.action == nil {
+                model.cancelMenuFlow()
+            } else {
+                Task { await model.performSetupAction() }
+            }
+        } label: {
+            Text(checklist.action?.buttonTitle ?? (checklist.isSetUp ? "Done" : "Not now"))
+                .frame(width: MenuTheme.Metrics.fleetSetupButtonWidth)
+        }
+        // The default button is blue, and leaving isn't what this page is for.
+        .keyboardShortcut(checklist.action == nil && !checklist.isSetUp ? .cancelAction : .defaultAction)
+        .disabled(model.isWorking)
+    }
+
+    @ViewBuilder
+    private var selectionActions: some View {
+        if model.actionableTargetCount > 0 {
+            urlActions
+        }
+        if model.selectedAppearanceActionVisible {
+            SelectedAppearanceButtons(
+                state: model.selectedAppearanceState,
+                scope: model.selectedActionScope(.setAppearance(.dark)),
+                isEnabled: !model.isWorking
+            ) { appearance in
+                Task { await model.setSelectedAppearance(appearance) }
+            }
+            .padding(.horizontal, MenuTheme.Metrics.rowHorizontalPadding)
+            .padding(.vertical, MenuTheme.Metrics.rowVerticalPadding)
+        }
+        if model.canPerformSelectedAction(.adjustTextSize(.larger)) {
+            textSizeRow
+        }
+        if model.selectedVolumeActionVisible {
+            FleetLevelSlider(
+                title: "Volume", value: model.selectedVolumePercent, summary: model.selectedVolumeSummary,
+                scope: model.selectedActionScope(.setVolume(percent: 50)), detail: model.selectedVolumeDetail,
+                minSystemImage: "speaker.wave.1", maxSystemImage: "speaker.wave.3",
+                isEnabled: !model.isWorking && model.canPerformSelectedAction(.setVolume(percent: 50))
+            ) { percentage in
+                Task { await model.commitSelectedVolume(percentage) }
+            }
+            .id("volume:" + selectionIdentity)
+        }
+        if model.selectedBrightnessActionVisible {
+            FleetLevelSlider(
+                title: "Brightness", value: model.selectedBrightnessPercent,
+                summary: model.selectedBrightnessSummary,
+                scope: model.selectedActionScope(.setBrightness(percent: 50)),
+                detail: model.selectedBrightnessDetail,
+                minSystemImage: "sun.min", maxSystemImage: "sun.max",
+                isEnabled: !model.isWorking && model.canPerformSelectedAction(.setBrightness(percent: 50))
+            ) { percentage in
+                Task { await model.commitSelectedBrightness(percentage) }
+            }
+            .id("brightness:" + selectionIdentity)
+        }
+        if model.canTakeSelectedScreenshots {
+            selectionRow("Save screenshots to Desktop", command: .screenshot(destinationPath: "")) {
+                Task { await model.takeSelectedScreenshots() }
+            }
+        }
+        if model.canPerformSelectedAction(.lock) {
+            selectionRow("Lock", command: .lock) {
+                Task { await model.performSelectedAction(.lock) }
+            }
+        }
+    }
+
+    private var textSizeRow: some View {
+        HStack(spacing: MenuTheme.Metrics.fleetActionSpacing) {
+            Text("Text size")
+            Spacer()
+            Text(model.selectedTextSizeSummary)
+                .font(MenuTheme.Typography.description)
+                .foregroundStyle(.secondary)
+            Button("Smaller", systemImage: "textformat.size.smaller") {
+                Task { await model.adjustSelectedTextSize(.smaller) }
+            }
+            .accessibilityLabel("Use smaller system text on selected devices")
+            Button("Larger", systemImage: "textformat.size.larger") {
+                Task { await model.adjustSelectedTextSize(.larger) }
+            }
+            .accessibilityLabel("Use larger system text on selected devices")
+        }
+        .labelStyle(.iconOnly)
+        .controlSize(.small)
+        .disabled(model.isWorking)
+        .padding(.horizontal, MenuTheme.Metrics.rowHorizontalPadding)
+        .padding(.vertical, MenuTheme.Metrics.rowVerticalPadding)
+    }
+
+    /// A row for the picked devices, with "1 of 2" at the end when some can't do it.
+    private func selectionRow(
+        _ title: String, command: DeviceCommand, action: @escaping () -> Void
+    ) -> some View {
+        let scope = model.selectedActionScope(command)
+        return Button(action: action) {
+            HStack {
+                Text(title)
+                Spacer()
                 if let scope {
                     Text(scope)
                         .font(MenuTheme.Typography.description)
@@ -413,6 +628,8 @@ public struct MenuContentView: View {
             }
         }
         .buttonStyle(.menuRow)
+        .disabled(model.isWorking)
+        .help(model.selectedActionNote(command) ?? title)
     }
 
     private var selectionIdentity: String {
@@ -493,6 +710,18 @@ public struct MenuContentView: View {
             case let .removeConfirmation(deviceID):
                 if let device = model.devices.first(where: { $0.id == deviceID }) {
                     removeDeviceFlow(device: device)
+                } else {
+                    missingDeviceFlow
+                }
+            case let .setup(deviceID):
+                if let checklist = model.setupChecklist, checklist.deviceID == deviceID {
+                    setupFlow(checklist)
+                } else {
+                    missingDeviceFlow
+                }
+            case let .createAction(deviceID):
+                if let device = model.devices.first(where: { $0.id == deviceID }) {
+                    createActionFlow(device: device)
                 } else {
                     missingDeviceFlow
                 }
@@ -791,21 +1020,24 @@ public struct MenuContentView: View {
 
     @ViewBuilder
     private func deviceContextMenu(for device: FleetDevice) -> some View {
+        Text(device.factsText)
+        Divider()
+
         if device.isAutomationReady {
             Button {
                 Task { await model.stopAutomation(deviceID: device.id) }
             } label: {
-                Label("Stop automation", systemImage: "stop.circle")
+                Label("Stop full control", systemImage: "stop.circle")
             }
             .disabled(!model.canStopAutomation(deviceID: device.id))
-            .accessibilityHint("Stops automation on \(device.name)")
+            .accessibilityHint("Stops tapping, typing and settings on \(device.name)")
         } else if device.isReachable, device.isEnrolled, device.isPaired,
-            device.isDeveloperModeEnabled
+            device.isDeveloperModeEnabled, !device.isOlderApple
         {
             Button {
                 Task { await model.startAutomation(deviceID: device.id) }
             } label: {
-                Label("Automate", systemImage: "play.circle")
+                Label("Start full control", systemImage: "play.circle")
             }
             .disabled(!model.canStartAutomation(deviceID: device.id))
             .accessibilityHint(model.automationUnlockGuidance)
@@ -813,7 +1045,7 @@ public struct MenuContentView: View {
 
         if device.isAutomationReady
             || device.isReachable && device.isEnrolled && device.isPaired
-                && device.isDeveloperModeEnabled
+                && device.isDeveloperModeEnabled && !device.isOlderApple
         {
             Divider()
         }
@@ -849,6 +1081,21 @@ public struct MenuContentView: View {
             Label("Change icon", systemImage: "square.grid.2x2")
         }
 
+        let power: [(DeviceCapability, String, String, DeviceCommand)] = [
+            (.unlock, "Unlock", "lock.open", .unlock),
+            (.restart, "Restart", "arrow.clockwise", .restart),
+            (.shutdown, "Shut down", "power", .shutdown),
+        ].filter { device.capabilities.contains($0.0) }
+        if !power.isEmpty {
+            Divider()
+            ForEach(power, id: \.1) { _, title, symbol, command in
+                Button(title, systemImage: symbol) { Task { await model.perform(command, on: device.id) } }
+                    .disabled(
+                        model.isWorking || !device.isReachable || !device.isEnrolled
+                            || device.readiness == .interacting)
+            }
+        }
+
         Divider()
 
         Button(role: .destructive) {
@@ -858,171 +1105,63 @@ public struct MenuContentView: View {
         }
     }
 
+    /// Fleet's own settings only. Anything about a device is with the device.
     private var settings: some View {
-        MenuAccordion(initiallyExpanded: previewState?.settingsExpanded ?? false) {
-            ScrollView(.vertical) {
-                SettingsStack {
-                    VStack(alignment: .leading, spacing: MenuTheme.Metrics.fleetActionSpacing) {
-                        Text("Device layout")
-                        Picker("Device layout", selection: $model.usesCompactDevicePresentation) {
-                            Text("Vertical list").tag(false)
-                            Text("Horizontal strip").tag(true)
-                        }
-                        .pickerStyle(.segmented)
-                        .labelsHidden()
-                        .accessibilityLabel("Device layout")
-                    }
-
-                    SettingRow(
-                        title: "Auto-refresh devices",
-                        description: "Periodically discovers devices and updates their status.",
-                        isOn: $model.automaticallyRefreshDevices
-                    )
-
-                    if let device = model.focusedDevice {
-                        VStack(alignment: .leading, spacing: MenuTheme.Metrics.fleetActionSpacing) {
-                            HStack(spacing: MenuTheme.Metrics.fieldSpacing) {
-                                FleetStatusDot(device: device)
-                                Text(device.name)
-                                    .font(MenuTheme.Typography.title)
-                                Spacer()
-                                Text(device.conciseStatus)
-                                    .font(MenuTheme.Typography.status)
-                                    .foregroundStyle(.secondary)
-                            }
-                            DetailLine(title: "Model", value: device.model)
-                            DetailLine(title: "Platform", value: device.platform.displayName)
-                            DetailLine(title: "Connection", value: device.transportText)
-                            if let detail = device.presentedStatusDetail {
-                                MenuNote(detail, style: device.readiness == .needsAttention ? .error : .quiet)
-                            }
-                            if let outcome = model.lastOutcome(for: device.id) {
-                                FleetOutcomeView(outcome: outcome)
-                            }
-                            if !device.capabilities.intersection(powerCapabilities).isEmpty {
-                                deviceActions(device)
-                            }
-                        }
-                    }
-
-                    if model.hasSelectedDevices {
-                        selectedDeviceSettings
-                    }
-
-                    if model.currentJobID != nil {
-                        Button("Cancel current action", systemImage: "xmark.circle") {
-                            Task { await model.cancelCurrentJob() }
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-
-                    if let diagnosticsReport = model.diagnosticsReport {
-                        FleetDiagnosticsDisclosure(
-                            report: diagnosticsReport,
-                            initiallyExpanded: previewState == .diagnostics
-                        )
-                    }
-
-                    VStack(alignment: .leading, spacing: MenuTheme.Metrics.settingSpacing) {
-                        LaunchAtLoginRow(controller: model.loginItem)
-                        ShowOnlyWhileConnectedRow(
-                            presence: model.presence,
-                            deviceNoun: "a device",
-                            appName: model.identity.name
-                        )
-                    }
-                }
-            }
-            .scrollIndicators(.visible)
-            // A maximum alone lets the live menu propose a zero-height
-            // viewport when this accordion opens. Reserve its usable height.
-            .frame(height: MenuTheme.Metrics.fleetSettingsMaximumHeight)
-            .accessibilityLabel("Fleet settings")
-        }
-    }
-
-    private var selectedDeviceSettings: some View {
-        VStack(alignment: .leading, spacing: MenuTheme.Metrics.settingSpacing) {
-            HStack {
-                Text(verbatim: "Selected devices")
-                    .font(MenuTheme.Typography.status)
-                Spacer()
-                Text("\(model.selectedCount)")
-                    .font(MenuTheme.Typography.description)
-                    .foregroundStyle(.secondary)
-            }
-            .accessibilityElement(children: .combine)
-            .accessibilityLabel("\(model.selectedCount) devices selected")
-
-            SelectedAppearanceButtons(
-                state: model.selectedAppearanceState,
-                isEnabled: model.canChangeSelectedAppearance
-            ) { appearance in
-                Task { await model.setSelectedAppearance(appearance) }
-            }
-
-            if let note = model.appearanceSelectionNote {
-                MenuNote(note)
-            }
-
-            VStack(alignment: .leading, spacing: MenuTheme.Metrics.fleetActionSpacing) {
+        MenuAccordion(isExpanded: $isSettingsOpen) {
+            SettingsStack {
                 HStack {
-                    VStack(alignment: .leading, spacing: MenuTheme.Metrics.labelSpacing) {
-                        Text(verbatim: "Default system text size")
-                        Text(model.selectedTextSizeSummary)
-                            .font(MenuTheme.Typography.description)
-                            .foregroundStyle(.secondary)
-                    }
+                    Text("Devices")
                     Spacer()
-                    Button("Smaller", systemImage: "textformat.size.smaller") {
-                        Task { await model.adjustSelectedTextSize(.smaller) }
+                    Picker("Device layout", selection: $model.usesCompactDevicePresentation) {
+                        Text("List").tag(false)
+                        Text("Strip").tag(true)
                     }
-                    .labelStyle(.iconOnly)
-                    .controlSize(.small)
-                    .disabled(!model.canAdjustSelectedTextSize)
-                    .accessibilityLabel("Use smaller system text on selected devices")
-
-                    Button("Larger", systemImage: "textformat.size.larger") {
-                        Task { await model.adjustSelectedTextSize(.larger) }
-                    }
-                    .labelStyle(.iconOnly)
-                    .controlSize(.small)
-                    .disabled(!model.canAdjustSelectedTextSize)
-                    .accessibilityLabel("Use larger system text on selected devices")
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .fixedSize()
+                    .accessibilityLabel("Device layout")
                 }
-
-                if let note = model.textSizeSelectionNote {
-                    MenuNote(note)
+                VStack(alignment: .leading, spacing: MenuTheme.Metrics.settingSpacing) {
+                    SettingRow(title: "Refresh automatically", isOn: $model.automaticallyRefreshDevices)
+                    LaunchAtLoginRow(controller: model.loginItem)
+                    SettingRow(
+                        title: "Hide when nothing is connected",
+                        isOn: Binding(
+                            get: { model.presence.showsOnlyWhileConnected },
+                            set: { model.presence.setShowsOnlyWhileConnected($0) }
+                        )
+                    )
+                    .help("Open \(model.identity.name) again to bring it back")
                 }
             }
-
-            if model.canPerformSelectedAction(.readPreferences) {
-                Button("Read device settings", systemImage: "arrow.clockwise") {
-                    Task { await model.refreshSelectedDevicePreferences() }
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .disabled(model.isWorking || model.isRefreshing)
-                .accessibilityHint("Reads appearance, text size, volume and brightness from eligible selected devices")
-            }
+            .padding(.bottom, MenuTheme.Metrics.sectionSpacing)
+            .accessibilityElement(children: .contain)
+            .accessibilityLabel("Fleet settings")
         }
     }
 }
 
 private struct SelectedAppearanceButtons: View {
     let state: SelectedAppearanceState
+    let scope: String?
     let isEnabled: Bool
     let action: (DeviceAppearance) -> Void
+
+    private var note: String {
+        let title = state == .mixed || state == .automatic ? state.title : nil
+        return [scope, title].compactMap(\.self).joined(separator: " · ")
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: MenuTheme.Metrics.fleetActionSpacing) {
             HStack {
                 Text("Appearance")
                 Spacer()
-                Text(state.title)
+                // The ticked button says Light or Dark, and an unread one says nothing.
+                Text(note)
                     .font(MenuTheme.Typography.description)
                     .foregroundStyle(.secondary)
+                    .help(state == .automatic ? "Choosing one turns Automatic off" : "")
             }
             HStack(spacing: MenuTheme.Metrics.fleetActionSpacing) {
                 appearanceButton("Light", appearance: .light, isSelected: state == .light)
@@ -1093,7 +1232,7 @@ private struct FleetLevelSlider: View {
             HStack {
                 Text(title)
                 Spacer()
-                Text(hasDraft ? "\(Int(draft.rounded()))%" : summary)
+                Text([scope, reading].compactMap(\.self).joined(separator: " · "))
                     .font(MenuTheme.Typography.description)
                     .foregroundStyle(.secondary)
             }
@@ -1130,14 +1269,8 @@ private struct FleetLevelSlider: View {
                     ? "Current setting is \(summary.lowercased()). Choose a percentage; it applies when released."
                     : "Changes apply when the slider is released."
             )
-            if let scope {
-                Text(scope)
-                    .font(MenuTheme.Typography.description)
-                    .foregroundStyle(.secondary)
-            }
-            if let detail {
-                MenuNote(detail)
-            }
+            // Only a slider that can't be moved needs to explain itself.
+            if !isEnabled, let detail { MenuNote(detail) }
         }
         .padding(.horizontal, MenuTheme.Metrics.rowHorizontalPadding)
         .padding(.vertical, MenuTheme.Metrics.rowVerticalPadding)
@@ -1152,6 +1285,8 @@ private struct FleetLevelSlider: View {
             draft = value ?? MenuTheme.Metrics.fleetLevelMidpoint
         }
     }
+
+    private var reading: String { hasDraft ? "\(Int(draft.rounded()))%" : summary }
 
     private func adjustDraft(_ direction: Double) {
         guard isEnabled else { return }
@@ -1272,7 +1407,6 @@ private struct AndroidWirelessCandidateRow: View {
             }
         }
         .buttonStyle(.menuRow)
-        .accessibilityElement(children: .ignore)
         .accessibilityLabel("\(displayName), \(identityText), \(status)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityHint("Selects only this Android phone for connection")
@@ -1323,7 +1457,7 @@ private struct AddFleetDeviceRow: View {
 
     var body: some View {
         Button(action: action) {
-            Label("Add device", systemImage: "plus.circle")
+            Label("Add a device", systemImage: "plus")
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .buttonStyle(.menuRow)
@@ -1346,7 +1480,6 @@ private struct CompactFleetDevice: View {
             FleetDeviceModuleLabel(device: device, iconSymbol: iconSymbol, isSelected: isSelected)
         }
         .buttonStyle(.plain)
-        .accessibilityElement(children: .ignore)
         .accessibilityLabel(
             device.accessibilitySummary(
                 isSelected: isSelected,
@@ -1357,8 +1490,7 @@ private struct CompactFleetDevice: View {
         )
         .accessibilityValue(isSelected ? "Selected" : "Not selected")
         .accessibilityHint(
-            (isSelected ? "Click deselects this device. " : "Click selects only this device. ")
-                + "Command-click toggles it; Shift-click selects a range."
+            "Click selects only this device. Command-click toggles it; Shift-click selects a range."
         )
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .frame(width: compactDeviceWidth)
@@ -1484,78 +1616,52 @@ private struct URLSubmitField: View {
 
 private struct DeviceFleetRow: View {
     let device: FleetDevice
+    let line: String
     let iconSymbol: String
-    let iconOverrideTitle: String?
+    let accessibilitySummary: String
     let isSelected: Bool
-    let isFocused: Bool
-    let outcome: DeviceOperationResult?
     let action: () -> Void
+    let fix: () -> Void
 
     @State private var isHovering = false
 
     var body: some View {
-        Button(action: action) {
-            HStack(alignment: .top, spacing: MenuTheme.Metrics.sectionSpacing) {
-                Image(systemName: iconSymbol)
-                    .frame(width: MenuTheme.Metrics.fleetDeviceIconWidth)
-                    .foregroundStyle(.secondary)
-                    .accessibilityHidden(true)
-
-                VStack(alignment: .leading, spacing: MenuTheme.Metrics.labelSpacing) {
-                    HStack(spacing: MenuTheme.Metrics.fleetActionSpacing) {
+        HStack(spacing: MenuTheme.Metrics.sectionSpacing) {
+            Button(action: action) {
+                HStack(spacing: MenuTheme.Metrics.sectionSpacing) {
+                    circle
+                    VStack(alignment: .leading, spacing: MenuTheme.Metrics.moduleTextSpacing) {
                         Text(device.name)
+                            .font(MenuTheme.Typography.title)
                             .lineLimit(1)
-                        if !device.isEnrolled {
-                            Text(verbatim: "SET UP")
-                                .font(.caption2.bold())
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                    Text(device.metadataText)
-                        .font(MenuTheme.Typography.description)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    HStack(spacing: MenuTheme.Metrics.fleetActionSpacing) {
-                        FleetStatusLabel(device: device)
-                        if let outcome {
-                            FleetOutcomeCompact(outcome: outcome)
-                        }
-                    }
-                    if let detail = device.presentedStatusDetail, device.readiness != .ready {
-                        Text(detail)
-                            .font(MenuTheme.Typography.description)
-                            .foregroundStyle(
-                                device.readiness == .needsAttention
-                                    ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary)
-                            )
+                        Text(line)
+                            .font(MenuTheme.Typography.status)
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
+                    Spacer(minLength: 0)
                 }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(accessibilitySummary)
+            .accessibilityValue(line)
+            .accessibilityHint(
+                device.isAway
+                    ? "Shows how to bring this device back"
+                    : "Click selects only this device. Command-click toggles it; Shift-click selects a range."
+            )
+            .accessibilityAddTraits(isSelected ? [.isButton, .isSelected] : .isButton)
 
-                Spacer(minLength: 0)
-                if isSelected {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.tint)
-                        .accessibilityHidden(true)
-                }
+            if let title = device.setupButtonTitle {
+                Button(title, action: fix)
+                    .controlSize(.small)
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel("\(title) \(device.name)")
+                    .accessibilityHint("Shows the next step for this device")
             }
         }
-        .buttonStyle(.plain)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(
-            device.accessibilitySummary(
-                isSelected: isSelected,
-                isFocused: isFocused,
-                outcome: outcome,
-                iconOverrideTitle: iconOverrideTitle
-            )
-        )
-        .accessibilityHint(
-            (isSelected ? "Click deselects this device. " : "Click selects only this device. ")
-                + "Command-click toggles it; Shift-click selects a range."
-        )
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .opacity(device.isAway && device.setupButtonTitle == nil ? MenuTheme.Metrics.fleetAwayOpacity : 1)
         .padding(.horizontal, MenuTheme.Metrics.rowHorizontalPadding)
         .padding(.vertical, MenuTheme.Metrics.rowVerticalPadding)
         .background {
@@ -1563,110 +1669,131 @@ private struct DeviceFleetRow: View {
                 .fill(AnyShapeStyle(.quaternary))
                 .opacity(isHovering ? 1 : 0)
         }
-        .contentShape(RoundedRectangle(cornerRadius: MenuTheme.Metrics.rowCornerRadius))
         .onHover { isHovering = $0 }
     }
-}
 
-private struct FleetStatusLabel: View {
-    let device: FleetDevice
-
-    var body: some View {
-        HStack(spacing: MenuTheme.Metrics.moduleSpacing) {
-            FleetStatusDot(device: device)
-            Text(device.conciseStatus)
-                .font(MenuTheme.Typography.description)
-                .foregroundStyle(.secondary)
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Status: \(device.conciseStatus)")
-    }
-}
-
-private struct FleetOutcomeCompact: View {
-    let outcome: DeviceOperationResult
-
-    var body: some View {
-        Label(outcome.shortTitle, systemImage: outcome.symbol)
-            .font(MenuTheme.Typography.description)
-            .foregroundStyle(outcome.isFailure ? AnyShapeStyle(.red) : AnyShapeStyle(.secondary))
-            .lineLimit(1)
-            .accessibilityLabel("Last job: \(outcome.accessibilityText)")
-    }
-}
-
-private struct FleetOutcomeView: View {
-    let outcome: DeviceOperationResult
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: MenuTheme.Metrics.labelSpacing) {
-            Label("Last job: \(outcome.shortTitle)", systemImage: outcome.symbol)
-                .font(MenuTheme.Typography.status)
-                .foregroundStyle(outcome.isFailure ? AnyShapeStyle(.red) : AnyShapeStyle(.primary))
-            if let message = outcome.presentedMessage {
-                MenuNote(message, style: outcome.isFailure ? .error : .quiet)
-            }
-        }
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("Last job: \(outcome.accessibilityText)")
-    }
-}
-
-private struct FleetDiagnosticsDisclosure: View {
-    let report: String
-    let initiallyExpanded: Bool
-
-    @State private var isExpanded: Bool
-
-    init(report: String, initiallyExpanded: Bool) {
-        self.report = report
-        self.initiallyExpanded = initiallyExpanded
-        _isExpanded = State(initialValue: initiallyExpanded)
-    }
-
-    var body: some View {
-        DisclosureGroup(isExpanded: $isExpanded) {
-            VStack(alignment: .leading, spacing: MenuTheme.Metrics.fleetActionSpacing) {
-                Text(report)
-                    .font(.caption.monospaced())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(8)
-                    .textSelection(.enabled)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                Button("Copy diagnostics", systemImage: "doc.on.doc") {
-                    let pasteboard = NSPasteboard.general
-                    pasteboard.clearContents()
-                    pasteboard.setString(report, forType: .string)
+    private var circle: some View {
+        let isInUse = device.readiness == .interacting
+        return Image(systemName: iconSymbol)
+            .font(MenuTheme.Typography.optionIcon)
+            .foregroundStyle(isSelected && !isInUse ? MenuTheme.Palette.onSelection : AnyShapeStyle(.primary))
+            .frame(width: MenuTheme.Metrics.optionIconSize, height: MenuTheme.Metrics.optionIconSize)
+            .background(
+                isInUse
+                    ? MenuTheme.Palette.fleetInUseFill
+                    : isSelected ? MenuTheme.Palette.selectionFill : MenuTheme.Palette.idleFill,
+                in: Circle()
+            )
+            .overlay {
+                if isInUse, isSelected {
+                    Circle().strokeBorder(Color.accentColor, lineWidth: MenuTheme.Metrics.fleetUseOutlineWidth)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .accessibilityHint("Copies the error code and technical details")
             }
-            .padding(.top, MenuTheme.Metrics.labelSpacing)
-        } label: {
-            Label("Diagnostics", systemImage: "stethoscope")
-                .font(MenuTheme.Typography.status)
-        }
-        .accessibilityHint("Shows technical details for troubleshooting")
+            .overlay(alignment: .bottomTrailing) {
+                FleetStatusDot(device: device)
+                    .padding(MenuTheme.Metrics.labelSpacing)
+                    .background(Color(nsColor: .windowBackgroundColor), in: Circle())
+                    .offset(x: MenuTheme.Metrics.labelSpacing, y: MenuTheme.Metrics.labelSpacing)
+            }
+            .accessibilityHidden(true)
     }
 }
 
-private struct DetailLine: View {
-    let title: String
-    let value: String
+/// A coloured square with an app's initials. Devices don't hand over real
+/// icons, and a made-up one would look like it was the app's.
+private struct AppTile: View {
+    let name: String
+    let identifier: String
+
+    private static let colours: [NSColor] = [
+        .systemBlue, .systemGreen, .systemOrange, .systemPurple, .systemPink, .systemTeal, .systemIndigo, .systemBrown,
+    ]
+
+    private var initials: String {
+        let words = name.split(whereSeparator: { !$0.isLetter && !$0.isNumber })
+        let letters = words.count > 1 ? words.prefix(2).compactMap(\.first) : Array(words.first?.prefix(1) ?? "?")
+        return String(letters).uppercased()
+    }
+
+    private var colour: Color {
+        // Swift's own hash changes on every launch, which would change the colour too.
+        let sum = identifier.unicodeScalars.reduce(0) { ($0 &* 31 &+ Int($1.value)) & 0xFFFF }
+        return Color(nsColor: Self.colours[sum % Self.colours.count])
+    }
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(title)
-                .foregroundStyle(.secondary)
-            Spacer()
-            Text(value)
-                .multilineTextAlignment(.trailing)
-                .textSelection(.enabled)
+        Text(initials)
+            .font(.caption2.bold())
+            .foregroundStyle(.white)
+            .frame(width: MenuTheme.Metrics.fleetAppTileSize, height: MenuTheme.Metrics.fleetAppTileSize)
+            .background(colour, in: RoundedRectangle(cornerRadius: MenuTheme.Metrics.fieldCornerRadius))
+            .accessibilityHidden(true)
+    }
+}
+
+private struct AppChoiceRow: View {
+    let app: InstalledApp
+    let isSelected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: MenuTheme.Metrics.sectionSpacing) {
+                AppTile(name: app.name, identifier: app.identifier)
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(app.name).lineLimit(1)
+                    if app.isOwnBuild {
+                        Text(app.identifier)
+                            .font(MenuTheme.Typography.description)
+                            .foregroundStyle(isSelected ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(isSelected ? MenuTheme.Palette.onSelection : AnyShapeStyle(.primary))
+            .padding(.horizontal, MenuTheme.Metrics.fieldSpacing)
+            .padding(.vertical, MenuTheme.Metrics.rowVerticalPadding)
+            .background(
+                isSelected ? MenuTheme.Palette.selectionFill : AnyShapeStyle(.clear),
+                in: RoundedRectangle(cornerRadius: MenuTheme.Metrics.rowCornerRadius)
+            )
+            .contentShape(Rectangle())
         }
-        .font(MenuTheme.Typography.description)
+        .buttonStyle(.plain)
         .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+    }
+}
+
+/// The rest of the menu's height, so the page fills the space the menu had.
+private struct SetupPageHeight: ViewModifier {
+    @Environment(\.menuTakeoverHeight) private var available
+
+    func body(content: Content) -> some View {
+        content.frame(
+            height: max(available ?? 0, MenuTheme.Metrics.fleetSetupMinimumHeight) - MenuTheme.Metrics.trayPadding * 2)
+    }
+}
+
+private extension DeviceSetupChecklist.StepState {
+    var progress: MenuStepRow.Progress {
+        switch self {
+        case .done: .done
+        case .current: .current
+        case .later: .later
+        }
+    }
+}
+
+private extension DeviceSetupChecklist.FleetAction {
+    var buttonTitle: String {
+        switch self {
+        case .startFullControl: "Turn on"
+        case .retryFullControl: "Try again"
+        case .fixMac: "Fix it"
+        }
     }
 }
 
@@ -1777,6 +1904,15 @@ extension FleetDevice {
         return parts.joined(separator: " · ")
     }
 
+    /// What it is, in one line, for the menu that opens from the device itself.
+    var factsText: String {
+        let system = platform == .android ? "Android" : formFactor == .tablet ? "iPadOS" : "iOS"
+        return [
+            model, osVersion.map { "\(system) \($0)" },
+            connections.isEmpty ? nil : transportText, liveState?.batteryLevel.map { "\($0)%" },
+        ].compactMap(\.self).joined(separator: ", ")
+    }
+
     var presentedStatusDetail: String? {
         guard readiness != .reserved, let statusDetail else { return nil }
         return DeviceFleetErrorPresentation.safeDetail(statusDetail, activity: "Device status")
@@ -1813,9 +1949,15 @@ extension FleetDevice {
         }
     }
 
-    var showsInlineSetup: Bool {
-        !isReachable || !isEnrolled || !isPaired || !isDeveloperModeEnabled
-            || readiness == .needsAttention
+    /// The button beside a device, only when Fleet has a next step to show.
+    var setupButtonTitle: String? {
+        guard activeOwner == nil else { return nil }
+        return switch setupStage {
+        case .away: nil
+        case .unpaired: "Pair"
+        case .locked, .developerModeOff, .notAdded: "Fix"
+        case .ready: automationIssue != nil && !isAutomationReady ? "Fix" : nil
+        }
     }
 
     func accessibilitySummary(

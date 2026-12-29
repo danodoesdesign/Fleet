@@ -390,25 +390,27 @@ import Testing
     #expect((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
 }
 
-@Test func inventoryPreservesRealAutomationFailureAcrossRefreshAndRestart() async throws {
+@Test func inventoryKeepsTheRealErrorAcrossRefreshAndTriesAfreshAfterRestart() async throws {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: directory) }
     let file = directory.appendingPathComponent("inventory.json")
     let store = DeviceInventoryStore(fileURL: file)
     var failed = onlineDevice(id: "failed-health")
-    failed.readiness = .needsAttention
-    failed.statusDetail = "Automation failed: Unlock required"
+    let issue = AutomationIssue(DeviceFleetError.macFault(.nodeMissing, detail: "env: node: No such file"))
+    failed.automationIssue = issue
+    failed.recomputeReadiness()
     _ = try await store.update(failed)
 
     let refreshed = try #require(
         try await store.reconcile(discovered: [onlineDevice(id: "failed-health")]).first)
-    #expect(refreshed.readiness == .needsAttention)
-    #expect(refreshed.statusDetail == "Automation failed: Unlock required")
+    #expect(refreshed.readiness == .online)
+    #expect(refreshed.automationIssue == issue)
+    #expect(refreshed.statusDetail?.contains("can’t find Node on this Mac") == true)
 
     let restored = try #require(try await DeviceInventoryStore(fileURL: file).devices().first)
     #expect(!restored.isAutomationReady)
-    #expect(restored.readiness == .needsAttention)
-    #expect(restored.statusDetail == "Automation failed: Unlock required")
+    #expect(restored.readiness == .online)
+    #expect(restored.automationIssue == nil)
 }
 
 @Test func urlValidationRejectsMacOnlyAndCredentialBearingURLs() throws {
@@ -744,8 +746,8 @@ import Testing
 
     let invalidated = try #require(try await coordinator.devices().first)
     #expect(!invalidated.isAutomationReady)
-    #expect(invalidated.readiness == .needsAttention)
-    #expect(invalidated.statusDetail == "Automation session is no longer responding")
+    #expect(invalidated.readiness == .online)
+    #expect(invalidated.automationIssue?.code == AutomationIssue.stoppedCode)
 }
 
 @Test func readinessLeaseDoesNotMakeAnUnpreparedDeviceAppearReservedOrReady() async throws {
@@ -797,8 +799,7 @@ import Testing
 
     let starting = try #require(try await coordinator.devices().first { $0.id == online.id })
     #expect(starting.readiness == .interacting)
-    #expect(starting.statusDetail?.contains("Starting automation") == true)
-    #expect(starting.statusDetail?.localizedCaseInsensitiveContains("unlock") == true)
+    #expect(starting.statusDetail?.localizedCaseInsensitiveContains("starting") == true)
     #expect(await recorder.executedDeviceIDs == [ready.id])
 
     await automation.releasePreparation(for: online.id)
@@ -834,15 +835,14 @@ import Testing
     let result = try #require(finished.results.first)
     #expect(finished.status == .failed)
     #expect(result.status == .failed)
-    #expect(result.errorMessage?.contains("Automation could not start") == true)
-    #expect(result.errorMessage?.localizedCaseInsensitiveContains("unlock") == true)
+    #expect(result.errorMessage?.localizedCaseInsensitiveContains("unlock") == false)
     #expect(await recorder.executedDeviceIDs.isEmpty)
     #expect(await automation.preparedDeviceIDs == [device.id])
     #expect(await automation.stoppedDeviceIDs == [device.id])
     let persisted = try #require(try await inventory.device(id: device.id))
     #expect(!persisted.isAutomationReady)
-    #expect(persisted.readiness == .needsAttention)
-    #expect(persisted.statusDetail?.hasPrefix("Automation failed:") == true)
+    #expect(persisted.readiness == .online)
+    #expect(persisted.automationIssue != nil)
 }
 
 @Test func cancellingAutomationJobDuringPrepareCleansSessionAndLease() async throws {
@@ -934,13 +934,14 @@ import Testing
     #expect(!persisted.isAutomationReady)
 }
 
-@Test func automationExecutionFailureStopsOwnedHelperAndInvalidatesReadiness() async throws {
+@Test(arguments: [true, false])
+func failedCommandOnlyStopsFullControlWhenItsHelperHasStoppedAnswering(helperAnswers: Bool) async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
-    let device = fixtureDevice(id: "failed-action")
+    let device = fixtureDevice(id: "failed-action-\(helperAnswers)")
     let inventory = DeviceInventoryStore(fileURL: root.appendingPathComponent("inventory.json"))
     _ = try await inventory.reconcile(discovered: [device])
-    let automation = FixtureAutomationManager(healthy: true)
+    let automation = FixtureAutomationManager(healthy: helperAnswers)
     let coordinator = DeviceFleetCoordinator(
         inventory: inventory,
         discovery: FixtureDiscovery(devices: [device]),
@@ -953,11 +954,11 @@ import Testing
     )
     let finished = try await waitForJob(submitted.id, coordinator: coordinator)
     #expect(finished.status == .failed)
-    #expect(await automation.stoppedDeviceIDs == [device.id])
+    #expect(await automation.stoppedDeviceIDs == (helperAnswers ? [] : [device.id]))
     let persisted = try #require(try await inventory.device(id: device.id))
-    #expect(!persisted.isAutomationReady)
-    #expect(persisted.readiness == .needsAttention)
-    #expect(persisted.statusDetail?.hasPrefix("Automation failed:") == true)
+    #expect(persisted.isAutomationReady == helperAnswers)
+    #expect(persisted.readiness == (helperAnswers ? .ready : .online))
+    #expect(persisted.automationIssue?.code == (helperAnswers ? nil : AutomationIssue.stoppedCode))
 }
 
 @Test func prepareAutomationNeverPublishesReadyUntilTheDeviceProbePasses() async throws {
@@ -979,7 +980,8 @@ import Testing
     }
     let persisted = try #require(try await inventory.device(id: device.id))
     #expect(!persisted.isAutomationReady)
-    #expect(persisted.readiness == .needsAttention)
+    #expect(persisted.readiness == .online)
+    #expect(persisted.automationIssue != nil)
     #expect(await automation.stoppedDeviceIDs == [device.id])
 }
 
@@ -1014,7 +1016,7 @@ import Testing
     #expect(await automation.stoppedDeviceIDs.isEmpty)
 }
 
-@Test func adapterFailureMarksDeviceUntilSuccessfulRediscovery() async throws {
+@Test func oneFailedCommandDoesNotMarkTheDeviceAsBroken() async throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     defer { try? FileManager.default.removeItem(at: root) }
     let device = fixtureDevice(id: "transport-failure")
@@ -1034,9 +1036,9 @@ import Testing
         ))
     _ = try await waitForJob(submitted.id, coordinator: coordinator)
 
-    let degraded = try #require(try await coordinator.devices().first)
-    #expect(degraded.readiness == .needsAttention)
-    #expect(degraded.statusDetail?.contains("Last command failed") == true)
+    let after = try #require(try await coordinator.devices().first)
+    #expect(after.readiness == .ready)
+    #expect(after.automationIssue == nil)
     let recovered = try #require(try await coordinator.discover().first)
     #expect(recovered.readiness == .ready)
     #expect(recovered.statusDetail == nil)
@@ -1195,6 +1197,7 @@ import Testing
         store: store,
         http: http,
         commandRunner: runner,
+        nodeLocator: nil,
         appleSigning: AppleAutomationSigningConfiguration(
             teamIdentifier: "EXAMPLE000",
             updatedWDABundleIdentifier: "design.example.DeviceFleet.WebDriverAgentRunner"
@@ -1224,9 +1227,10 @@ import Testing
     let device = fixtureDevice(id: "timeout")
     let error = AppiumSessionManager.sessionCreationTimeoutError(for: device)
     let expected =
-        "WebDriverAgent did not finish starting within 180 seconds. Keep \(device.name) unlocked and connected, "
-        + "then run the automation check again."
-    #expect(error.localizedDescription == expected)
+        "within 180 seconds"
+    // A timeout doesn't say whose fault it was, so it mustn't tell anyone to unlock anything.
+    #expect(error.localizedDescription.contains(expected))
+    #expect(!error.localizedDescription.localizedCaseInsensitiveContains("unlock"))
 }
 
 @Test func stopAllInvalidatesPreparationBeforeAppiumProcessLaunch() async throws {
@@ -1243,6 +1247,7 @@ import Testing
         store: store,
         http: http,
         commandRunner: runner,
+        nodeLocator: nil,
         appleSigning: AppleAutomationSigningConfiguration(
             teamIdentifier: "EXAMPLE000",
             updatedWDABundleIdentifier: "design.example.DeviceFleet.WebDriverAgentRunner"

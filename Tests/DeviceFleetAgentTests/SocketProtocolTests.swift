@@ -402,3 +402,107 @@ func screenshotAgentMappingPreservesDirectoryIntent(path: String) async throws {
         URL(fileURLWithPath: destination).standardizedFileURL.path
             == URL(fileURLWithPath: expanded).standardizedFileURL.path)
 }
+
+// MARK: Short names, waiting, and saved actions
+
+private func startedServer(
+    _ handler: @escaping @Sendable (FleetWireRequest) async -> FleetWireResponse
+) throws -> (FleetSocketServer, SocketAgentCommandExecutor) {
+    let url = shortSocketURL()
+    let server = FleetSocketServer(path: url)
+    try server.start(handler: handler)
+    return (
+        server,
+        SocketAgentCommandExecutor(
+            client: FleetSocketClient(path: url), pollInterval: .milliseconds(5), promptPatience: .milliseconds(20))
+    )
+}
+
+private func runningJob(id: UUID, status: FleetJobStatus, waitingOn: DevicePrompt? = nil) -> FleetJob {
+    var job = FleetJob(
+        id: id,
+        request: FleetJobRequest(
+            target: .devices([DeviceID(rawValue: "android:1")]), command: .openURL("https://example.com"), owner: "t"),
+        status: status,
+        results: [
+            DeviceOperationResult(
+                deviceID: DeviceID(rawValue: "android:1"), status: status == .completed ? .succeeded : .running)
+        ], createdAt: Date())
+    job.results[0].waitingOn = waitingOn
+    return job
+}
+
+@Test func shortNamesReachTheRightDeviceAndUnclearOnesAreRefused() async throws {
+    let duo = enrolledPhone(id: "apple:duo", platform: .apple, name: "demoduo")
+    let pixel = enrolledPhone(id: "android:3a", platform: .android, name: "Google Pixel 3a")
+    let other = enrolledPhone(id: "android:5", platform: .android, name: "Google Pixel 5")
+    let recorder = WireRecorder { request in
+        if case .listDevices = request { return .devices([duo, pixel, other]) }
+        return .accepted
+    }
+    let (server, executor) = try startedServer { await recorder.handle($0) }
+    defer { server.stop() }
+
+    _ = await executor.execute(.checklist(device: "duo"))
+    #expect(await recorder.requests.last == .setupChecklist(deviceID: duo.id))
+    _ = await executor.execute(
+        .action(AgentActionRequest(target: "duo, pixel-3a", owner: "t", action: .openURL("https://example.com"))))
+    guard case let .submitJob(job) = await recorder.requests.last else { Issue.record("No job"); return }
+    #expect(job.target == .devices([pixel.id, duo.id].sorted()))
+
+    let unclear = await executor.execute(.checklist(device: "pixel"))
+    #expect(unclear.isError)
+    #expect(unclear.errorCode == "unknown_device")
+    #expect(unclear.summary.contains("google-pixel-3a") && unclear.summary.contains("google-pixel-5"))
+}
+
+@Test func waitingReturnsWhenTheJobEndsOrThePhoneKeepsAsking() async throws {
+    let id = UUID()
+    let polls = WireRecorder { _ in .job(runningJob(id: id, status: .running)) }
+    let (server, executor) = try startedServer { request in
+        _ = await polls.handle(request)
+        return .job(runningJob(id: id, status: await polls.requests.count < 4 ? .running : .completed))
+    }
+    let done = await executor.execute(.waitForJob(jobID: id, timeoutSeconds: 5))
+    server.stop()
+    #expect(!done.isError)
+    #expect(await polls.requests.count == 4)
+
+    let (asking, askingExecutor) = try startedServer { _ in
+        .job(
+            runningJob(
+                id: id, status: .running,
+                waitingOn: DevicePrompt(message: "Play Protect is asking about an app", isConfirmed: true)))
+    }
+    let prompt = await askingExecutor.execute(.waitForJob(jobID: id, timeoutSeconds: 5))
+    asking.stop()
+    #expect(prompt.errorCode == "waiting_on_device")
+    #expect(prompt.summary.contains("Play Protect is asking"))
+
+    let (slow, slowExecutor) = try startedServer { _ in .job(runningJob(id: id, status: .running)) }
+    let timedOut = await slowExecutor.execute(.waitForJob(jobID: id, timeoutSeconds: 0.05))
+    slow.stop()
+    #expect(timedOut.errorCode == "still_running")
+}
+
+@Test func savedActionsRunByNameAndSayWhichDeviceWhenTwoHaveThem() async throws {
+    let first = DeviceAction(
+        deviceID: DeviceID(rawValue: "android:3a"), appIdentifier: "a.b", appName: "Storage battery")
+    let second = DeviceAction(
+        deviceID: DeviceID(rawValue: "android:5"), appIdentifier: "a.b", appName: "Storage battery")
+    let recorder = WireRecorder { request in
+        if case let .listActions(deviceID) = request {
+            return .actions([first, second].filter { deviceID == nil || $0.deviceID == deviceID })
+        }
+        return .accepted
+    }
+    let (server, executor) = try startedServer { await recorder.handle($0) }
+    defer { server.stop() }
+
+    let unclear = await executor.execute(
+        .runAction(action: "storage battery", device: nil, owner: "t", sessionID: nil))
+    #expect(unclear.errorCode == "ambiguous_action")
+    _ = await executor.execute(
+        .runAction(action: "storage battery", device: "android:5", owner: "t", sessionID: nil))
+    #expect(await recorder.requests.last == .runAction(id: second.id, owner: "t", leases: []))
+}

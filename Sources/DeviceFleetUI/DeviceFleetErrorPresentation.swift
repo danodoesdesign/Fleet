@@ -2,12 +2,14 @@ import DeviceFleetCore
 import Foundation
 
 /// A short recovery message for the menu plus the original failure for
-/// diagnostics. Backend payloads must never become primary UI copy.
-public struct DeviceFleetErrorPresentation: Equatable, Sendable {
+/// anyone who opens Details. Backend payloads must never become primary UI copy.
+public struct DeviceFleetErrorPresentation: Hashable, Sendable {
     public let title: String
     public let message: String
     public let code: String?
     public let technicalDetails: String?
+
+    static let refreshTitle = "Device refresh failed"
 
     public init(
         title: String,
@@ -21,12 +23,10 @@ public struct DeviceFleetErrorPresentation: Equatable, Sendable {
         self.technicalDetails = technicalDetails
     }
 
-    public var diagnosticsReport: String? {
-        guard code != nil || technicalDetails != nil else { return nil }
-        var parts = [title]
-        if let code { parts.append("Code: \(code)") }
-        if let technicalDetails { parts.append(technicalDetails) }
-        return parts.joined(separator: "\n\n")
+    /// The original error and its code, when they say more than the message.
+    public var exactWords: String? {
+        guard let technicalDetails, technicalDetails != message else { return nil }
+        return [technicalDetails, code.map { "Code: \($0)" }].compactMap(\.self).joined(separator: "\n\n")
     }
 
     public static func make(error: Error, activity: String) -> Self {
@@ -54,6 +54,13 @@ public struct DeviceFleetErrorPresentation: Equatable, Sendable {
             || lowercasedContext.contains("uiautomator")
         let isAndroidConnectionFailure = lowercasedContext.contains("connecting android")
 
+        // Core has already worked out what these are and whose fault they are.
+        if let summary = explainedSummary(of: rawMessage, code: code) {
+            return Self(
+                title: code?.hasPrefix("mac_") == true ? "This one is your Mac" : title,
+                message: summary, code: code, technicalDetails: rawMessage)
+        }
+
         let message: String
         if code == DeviceFleetError.cancelled.code {
             message = "The action was cancelled."
@@ -64,9 +71,9 @@ public struct DeviceFleetErrorPresentation: Equatable, Sendable {
         } else if isAutomationFailure {
             message = automationRecoveryMessage(rawMessage: rawMessage, lowercasedContext: lowercasedContext)
         } else if isTechnicalPayload(rawMessage) {
-            message = "Try again. If it keeps failing, open Settings and copy the diagnostics."
+            message = "That didn’t work. Try again."
         } else {
-            message = concise(rawMessage, fallback: "Try again. If it keeps failing, open Settings for diagnostics.")
+            message = concise(rawMessage, fallback: "Try again.")
         }
 
         return Self(
@@ -75,6 +82,15 @@ public struct DeviceFleetErrorPresentation: Equatable, Sendable {
             code: code,
             technicalDetails: rawMessage.isEmpty ? nil : rawMessage
         )
+    }
+
+    private static func explainedSummary(of rawMessage: String, code: String?) -> String? {
+        if let range = rawMessage.range(of: " The error was: ") {
+            return String(rawMessage[..<range.lowerBound])
+        }
+        guard let code else { return nil }
+        if let fault = MacFault(rawValue: code) { return fault.summary }
+        return DeviceNeed(rawValue: code) == nil || isTechnicalPayload(rawMessage) ? nil : rawMessage
     }
 
     public static func safeDetail(_ rawMessage: String, activity: String) -> String {
@@ -118,9 +134,9 @@ public struct DeviceFleetErrorPresentation: Equatable, Sendable {
 
     private static func failureTitle(for activity: String) -> String {
         let lowercased = activity.lowercased()
-        if lowercased.contains("automation") { return "Automation check failed" }
+        if lowercased.contains("automation") { return "Full control didn’t start" }
         if lowercased.contains("discover") || lowercased.contains("refresh") {
-            return "Device refresh failed"
+            return refreshTitle
         }
         if lowercased.contains("enroll") { return "Enrollment failed" }
         if lowercased.contains("remov") { return "Removal failed" }
@@ -145,29 +161,29 @@ public struct DeviceFleetErrorPresentation: Equatable, Sendable {
                 || lowercasedContext.contains("timed out"))
         {
             return
-                "WebDriverAgent took too long to start. Keep the device unlocked and connected, then run the automation check again."
+                "Fleet’s helper took too long to start on the device. Try again. The first start is the slowest."
         }
         if lowercasedContext.contains("ios sdk") || lowercasedContext.contains("xcode version") {
             return concise(
                 rawMessage,
                 fallback:
-                    "Install an Xcode version that supports this device’s iOS version, then run the automation check again."
+                    "Install an Xcode version that supports this device’s iOS version, then try again."
             )
         }
         if lowercasedContext.contains("automation signing")
             || lowercasedContext.contains("development team")
         {
             return
-                "Sign Fleet with an Apple Development team, then run the automation check again."
+                "Sign Fleet with an Apple Development team, then try again."
         }
         if lowercasedContext.contains("runtime")
             || lowercasedContext.contains("executable")
             || lowercasedContext.contains("driver") && lowercasedContext.contains("not found")
         {
-            return "Install or repair Appium and its platform driver, then run the automation check again."
+            return "Install or repair Appium and its platform driver on this Mac, then try again."
         }
         return
-            "Unlock the device, confirm developer access and its connection to this Mac, then run the automation check again."
+            "Fleet doesn’t recognise the error, so it can’t say what to fix."
     }
 
     private static func androidConnectionRecoveryMessage(for lowercasedContext: String) -> String {
