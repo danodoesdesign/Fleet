@@ -84,9 +84,15 @@ public actor AppiumSessionStore {
 
 public protocol AutomationSessionManaging: Sendable {
     func prepare(device: FleetDevice) async throws -> AppiumSession
+    /// What the device is waiting for someone to do while `prepare` runs.
+    func waitingOn(deviceID: DeviceID) async -> DevicePrompt?
     func probe(deviceID: DeviceID) async -> Bool
     func stop(deviceID: DeviceID) async
     func stopAll() async
+}
+
+public extension AutomationSessionManaging {
+    func waitingOn(deviceID: DeviceID) async -> DevicePrompt? { nil }
 }
 
 public struct AppleAutomationSigningConfiguration: Equatable, Sendable {
@@ -215,6 +221,8 @@ public actor AppiumSessionManager: AutomationSessionManaging {
     private struct ManagedSession {
         var session: AppiumSession
         var process: Process
+        /// Held so the pipe stays open for as long as the server writes to it.
+        var output: ProcessOutputTail
     }
 
     private struct OwnedDescendant: Sendable {
@@ -229,13 +237,20 @@ public actor AppiumSessionManager: AutomationSessionManaging {
     private let http: any HTTPRequestSending
     private let androidEndpointResolver: (any AndroidAutomationEndpointResolving)?
     private let commandRunner: any CommandRunning
+    private let nodeLocator: (any NodeLocating)?
     private let appleSigning: AppleAutomationSigningConfiguration?
+    private let usbmux: (any UsbmuxDeviceListing)?
+    private var helpers: [DeviceID: Process] = [:]
+    private var helperOutputs: [DeviceID: ProcessOutputTail] = [:]
+    private var waiting: [DeviceID: DevicePrompt] = [:]
     private var managed: [DeviceID: ManagedSession] = [:]
     private var starting: [DeviceID: Process] = [:]
     private var preparationGenerations: [DeviceID: UUID] = [:]
     private var nextPort: UInt16 = 4_723
 
     static let sessionCreationTimeout: TimeInterval = 180
+    /// A first build is slow, and iOS itself allows a minute for the passcode.
+    static let helperStartTimeout: Duration = .seconds(300)
 
     public init(
         runtime: AutomationRuntime,
@@ -243,13 +258,17 @@ public actor AppiumSessionManager: AutomationSessionManaging {
         http: any HTTPRequestSending = URLSessionHTTPClient(),
         androidEndpointResolver: (any AndroidAutomationEndpointResolving)? = nil,
         commandRunner: any CommandRunning = ProcessCommandRunner(),
-        appleSigning: AppleAutomationSigningConfiguration? = AppleAutomationSigningLocator.currentProcess()
+        nodeLocator: (any NodeLocating)?,
+        appleSigning: AppleAutomationSigningConfiguration? = AppleAutomationSigningLocator.currentProcess(),
+        usbmux: (any UsbmuxDeviceListing)? = nil
     ) {
         self.runtime = runtime
         self.store = store
         self.http = http
         self.commandRunner = commandRunner
+        self.nodeLocator = nodeLocator
         self.appleSigning = appleSigning
+        self.usbmux = usbmux
         self.androidEndpointResolver =
             androidEndpointResolver
             ?? runtime.androidHomeURL.map {
@@ -284,15 +303,15 @@ public actor AppiumSessionManager: AutomationSessionManaging {
             applePlatformVersion = nil
         } else {
             guard appleSigning != nil else {
-                throw DeviceFleetError.transport(
-                    "Apple automation signing is unavailable. Sign Fleet with an Apple Development team, "
-                        + "then run the automation check again."
-                )
+                throw DeviceFleetError.macFault(.signingMissing, detail: nil)
             }
             automationIdentifier = device.nativeIdentifier
             applePlatformVersion = await applePlatformVersionOverride(for: device)
             try ensureCurrentPreparation(generation, deviceID: device.id)
         }
+
+        let nodeDirectory = try await nodeLocator?.nodeDirectory()
+        try ensureCurrentPreparation(generation, deviceID: device.id)
 
         let serverPort = try allocatePort()
         let automationPort = try allocatePort()
@@ -301,27 +320,40 @@ public actor AppiumSessionManager: AutomationSessionManaging {
         let process = Process()
         process.executableURL = runtime.appiumExecutableURL
         process.arguments = ["--address", "127.0.0.1", "--port", String(serverPort), "--base-path", "/wd/hub"]
-        process.environment = ProcessInfo.processInfo.environment.merging(runtime.environment) { _, supplied in supplied
+        var environment = ProcessInfo.processInfo.environment.merging(runtime.environment) { _, supplied in supplied }
+        if let nodeDirectory {
+            environment["PATH"] = [nodeDirectory.path, environment["PATH"]].compactMap { $0 }.joined(separator: ":")
         }
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
+        process.environment = environment
+        let output = ProcessOutputTail()
+        process.standardOutput = output.pipe
+        process.standardError = output.pipe
         do {
             try process.run()
             starting[device.id] = process
         } catch {
-            throw DeviceFleetError.transport("Could not start Appium: \(error.localizedDescription)")
+            throw DeviceFleetError.macFault(.helperMissing, detail: error.localizedDescription)
         }
 
         do {
-            try await waitUntilReady(at: baseURL.appendingPathComponent("status"), process: process)
+            try await waitUntilReady(at: baseURL.appendingPathComponent("status"), process: process, output: output)
             try ensureCurrentPreparation(generation, deviceID: device.id)
+            var helperURL: URL?
+            if device.platform == .apple, let appleSigning, await needsHelperFromXcode(device) {
+                try ensureCurrentPreparation(generation, deviceID: device.id)
+                helperURL = try await startHelper(
+                    on: device, signing: appleSigning, minimumVersion: applePlatformVersion ?? device.osVersion,
+                    port: automationPort, generation: generation)
+                try ensureCurrentPreparation(generation, deviceID: device.id)
+            }
             let capabilities = Self.capabilities(
                 for: device,
                 automationIdentifier: automationIdentifier,
                 automationPort: automationPort,
                 secondaryPort: secondaryPort,
                 appleSigning: appleSigning,
-                applePlatformVersion: applePlatformVersion
+                applePlatformVersion: applePlatformVersion,
+                helperURL: helperURL
             )
             let body = try JSONSerialization.data(withJSONObject: ["capabilities": ["alwaysMatch": capabilities]])
             let response: HTTPResponse
@@ -333,6 +365,11 @@ public actor AppiumSessionManager: AutomationSessionManaging {
                 )
             } catch {
                 if Self.isRequestTimeout(error) {
+                    // Xcode's own output says when it's stuck behind a lock screen.
+                    if let need = AutomationFailureClassifier.deviceNeed(in: output.text) {
+                        throw DeviceFleetError.deviceNeeds(
+                            need, device: device.name, detail: AutomationFailureClassifier.tail(of: output.text))
+                    }
                     throw Self.sessionCreationTimeoutError(for: device)
                 }
                 throw error
@@ -342,8 +379,9 @@ public actor AppiumSessionManager: AutomationSessionManaging {
                 throw DeviceFleetError.cancelled
             }
             guard (200..<300).contains(response.statusCode) else {
-                throw DeviceFleetError.transport(
-                    "Appium session creation failed with HTTP \(response.statusCode): \(String(decoding: response.data, as: UTF8.self))"
+                throw AutomationFailureClassifier.sessionFailure(
+                    AutomationFailureClassifier.message(fromAppiumResponse: response.data),
+                    deviceName: device.name
                 )
             }
             let json = try JSONSerialization.jsonObject(with: response.data) as? [String: Any]
@@ -354,7 +392,7 @@ public actor AppiumSessionManager: AutomationSessionManaging {
             let session = AppiumSession(id: id, serverURL: baseURL)
             guard await probeWithRetry(session: session) else {
                 throw DeviceFleetError.transport(
-                    "Automation started but did not pass its device health check. Unlock \(device.name) and try again."
+                    "Full control started on \(device.name), but the device then stopped answering"
                 )
             }
             try ensureCurrentPreparation(generation, deviceID: device.id)
@@ -368,7 +406,7 @@ public actor AppiumSessionManager: AutomationSessionManaging {
                 throw DeviceFleetError.cancelled
             }
             starting.removeValue(forKey: device.id)
-            managed[device.id] = ManagedSession(session: session, process: process)
+            managed[device.id] = ManagedSession(session: session, process: process, output: output)
             return session
         } catch {
             let ownsGeneration = preparationGenerations[device.id] == generation
@@ -379,9 +417,100 @@ public actor AppiumSessionManager: AutomationSessionManaging {
             if starting[device.id] === process {
                 starting.removeValue(forKey: device.id)
             }
+            waiting.removeValue(forKey: device.id)
+            let helper = ownsGeneration ? helpers.removeValue(forKey: device.id) : nil
             await Self.terminate(process)
+            if let helper { await Self.terminate(helper) }
             throw error
         }
+    }
+
+    public func waitingOn(deviceID: DeviceID) -> DevicePrompt? { waiting[deviceID] }
+
+    /// True when the device is connected but isn't on the list Appium looks at.
+    private func needsHelperFromXcode(_ device: FleetDevice) async -> Bool {
+        guard let known = await usbmux?.devices() else { return false }
+        return !known.contains { $0.udid.caseInsensitiveCompare(device.nativeIdentifier) == .orderedSame }
+    }
+
+    private func startHelper(
+        on device: FleetDevice, signing: AppleAutomationSigningConfiguration, minimumVersion: String?,
+        port: UInt16, generation: UUID
+    ) async throws -> URL {
+        let plan = AppleHelperPlan(
+            device: device,
+            projectURL: AppleHelperPlan.projectURL(in: runtime.appiumHomeURL),
+            buildDirectory: AppleHelperPlan.buildDirectory(
+                for: device, appIdentifier: Bundle.main.bundleIdentifier ?? "org.example.review.DeviceFleet"),
+            signing: signing, minimumVersion: Self.majorAndMinor(of: minimumVersion ?? "17.0"), port: port)
+        guard FileManager.default.fileExists(atPath: plan.projectURL.path) else {
+            throw DeviceFleetError.macFault(.helperMissing, detail: "Not found: \(plan.projectURL.path)")
+        }
+        try FileManager.default.createDirectory(at: plan.buildDirectory, withIntermediateDirectories: true)
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        process.arguments = plan.arguments
+        process.environment = ProcessInfo.processInfo.environment.merging(plan.environment) { _, supplied in supplied }
+        process.currentDirectoryURL = plan.projectURL.deletingLastPathComponent()
+        let output = ProcessOutputTail(limit: 262_144)
+        process.standardOutput = output.pipe
+        process.standardError = output.pipe
+        do {
+            try process.run()
+        } catch {
+            throw DeviceFleetError.macFault(.buildFailed, detail: error.localizedDescription)
+        }
+        helpers[device.id] = process
+        helperOutputs[device.id] = output
+        defer { waiting.removeValue(forKey: device.id) }
+
+        let clock = ContinuousClock()
+        let deadline = clock.now + Self.helperStartTimeout
+        var openedAt: ContinuousClock.Instant?
+        while clock.now < deadline {
+            try ensureCurrentPreparation(generation, deviceID: device.id)
+            guard process.isRunning else {
+                throw AppleHelperOutput.failure(await output.finalText(), deviceName: device.name)
+            }
+            switch AppleHelperOutput.stage(of: output.text) {
+            case .building: break
+            case .waitingForDevice:
+                let opened = openedAt ?? clock.now
+                openedAt = opened
+                // Without a passcode to enter, the helper is ready in a second or two.
+                if clock.now - opened > .seconds(3) { waiting[device.id] = .passcodeForFullControl }
+            case .ready:
+                return try await helperAddress(on: device, port: port)
+            }
+            try await Task.sleep(for: .milliseconds(250))
+        }
+        throw Self.sessionCreationTimeoutError(for: device)
+    }
+
+    private func helperAddress(on device: FleetDevice, port: UInt16) async throws -> URL {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(
+            "device-fleet-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: file) }
+        for attempt in 0..<3 {
+            if attempt > 0 { try await Task.sleep(for: .seconds(1)) }
+            _ = try? await commandRunner.run(
+                CommandInvocation(
+                    executableURL: URL(fileURLWithPath: "/usr/bin/xcrun"),
+                    arguments: AppleTunnel.arguments(udid: device.nativeIdentifier, outputPath: file.path)))
+            if let data = try? Data(contentsOf: file), let address = AppleTunnel.address(in: data),
+                let url = AppleTunnel.helperURL(address: address, port: port)
+            {
+                return url
+            }
+        }
+        throw DeviceFleetError.transport(
+            "Fleet’s helper started on \(device.name), but this Mac couldn’t find its address")
+    }
+
+    /// Xcode wants "18.7", not "18.7.7".
+    static func majorAndMinor(of version: String) -> String {
+        let parts = version.split(separator: ".").prefix(2)
+        return parts.count == 2 ? parts.joined(separator: ".") : "\(version).0"
     }
 
     public func probe(deviceID: DeviceID) async -> Bool {
@@ -402,12 +531,16 @@ public actor AppiumSessionManager: AutomationSessionManaging {
 
     public func stopAll() async {
         let deviceIDs = Set(managed.keys).union(starting.keys).union(preparationGenerations.keys)
+            .union(helpers.keys)
         preparationGenerations.removeAll()
+        waiting.removeAll()
+        helperOutputs.removeAll()
 
         var processes: [Process] = []
         for deviceID in deviceIDs {
             if let process = starting.removeValue(forKey: deviceID) { processes.append(process) }
             if let session = managed.removeValue(forKey: deviceID) { processes.append(session.process) }
+            if let helper = helpers.removeValue(forKey: deviceID) { processes.append(helper) }
             await store.remove(for: deviceID)
         }
         await withTaskGroup(of: Void.self) { group in
@@ -418,7 +551,7 @@ public actor AppiumSessionManager: AutomationSessionManaging {
     }
 
     func ownedProcessCount() -> Int {
-        managed.count + starting.count
+        managed.count + starting.count + helpers.count
     }
 
     private func ensureCurrentPreparation(_ generation: UUID, deviceID: DeviceID) throws {
@@ -431,11 +564,15 @@ public actor AppiumSessionManager: AutomationSessionManaging {
     private func removeOwnedResources(deviceID: DeviceID) async {
         let startingProcess = starting.removeValue(forKey: deviceID)
         let managedSession = managed.removeValue(forKey: deviceID)
+        let helper = helpers.removeValue(forKey: deviceID)
+        helperOutputs.removeValue(forKey: deviceID)
+        waiting.removeValue(forKey: deviceID)
         // Remove the externally visible session before yielding for process
         // cleanup so an older stop cannot erase a replacement's registration.
         await store.remove(for: deviceID)
         if let startingProcess { await Self.terminate(startingProcess) }
         if let managedSession { await Self.terminate(managedSession.process) }
+        if let helper { await Self.terminate(helper) }
     }
 
     private func probe(session: AppiumSession) async -> Bool {
@@ -481,12 +618,16 @@ public actor AppiumSessionManager: AutomationSessionManaging {
         return AppleAutomationPlatformVersion.override(deviceVersion: device.osVersion, sdkVersion: sdkVersion)
     }
 
-    private func waitUntilReady(at statusURL: URL, process: Process) async throws {
+    private func waitUntilReady(
+        at statusURL: URL, process: Process, output: ProcessOutputTail
+    ) async throws {
         let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: .seconds(10))
+        let deadline = clock.now.advanced(by: .seconds(30))
         while clock.now < deadline {
             try Task.checkCancellation()
-            if !process.isRunning { throw DeviceFleetError.transport("Appium exited before becoming ready") }
+            if !process.isRunning {
+                throw AutomationFailureClassifier.serverStartFailure(output: await output.finalText())
+            }
             if let response = try? await http.send(
                 method: "GET", url: statusURL, body: nil, timeoutInterval: 1),
                 (200..<300).contains(response.statusCode)
@@ -495,7 +636,8 @@ public actor AppiumSessionManager: AutomationSessionManaging {
             }
             try await Task.sleep(for: .milliseconds(100))
         }
-        throw DeviceFleetError.transport("Appium did not become ready within 10 seconds")
+        throw DeviceFleetError.macFault(
+            .helperSlow, detail: AutomationFailureClassifier.tail(of: output.text))
     }
 
     private nonisolated static func terminate(_ process: Process) async {
@@ -631,13 +773,11 @@ public actor AppiumSessionManager: AutomationSessionManaging {
         switch device.platform {
         case .apple:
             .transport(
-                "WebDriverAgent did not finish starting within 180 seconds. Keep \(device.name) unlocked and "
-                    + "connected, then run the automation check again."
+                "WebDriverAgent did not finish starting on \(device.name) within 180 seconds."
             )
         case .android:
             .transport(
-                "Android automation did not finish starting within 180 seconds. Keep \(device.name) unlocked and "
-                    + "connected, then run the automation check again."
+                "Android automation did not finish starting on \(device.name) within 180 seconds."
             )
         }
     }
@@ -653,10 +793,26 @@ public actor AppiumSessionManager: AutomationSessionManaging {
         automationPort: UInt16,
         secondaryPort: UInt16,
         appleSigning: AppleAutomationSigningConfiguration? = nil,
-        applePlatformVersion: String? = nil
+        applePlatformVersion: String? = nil,
+        helperURL: URL? = nil
     ) -> [String: Any] {
         switch device.platform {
         case .apple:
+            if let helperURL {
+                // The helper is already running, so Appium has nothing to build
+                // or sign. Its log capture needs the older device list, and so
+                // does its video port, which is fatal to ask for and optional
+                // when left out.
+                return [
+                    "platformName": "iOS",
+                    "appium:automationName": "XCUITest",
+                    "appium:udid": automationIdentifier,
+                    "appium:platformVersion": majorAndMinor(of: device.osVersion ?? applePlatformVersion ?? "17.0"),
+                    "appium:webDriverAgentUrl": helperURL.absoluteString,
+                    "appium:newCommandTimeout": 120,
+                    "appium:skipLogCapture": true,
+                ]
+            }
             var capabilities: [String: Any] = [
                 "platformName": "iOS",
                 "appium:automationName": "XCUITest",
@@ -664,6 +820,7 @@ public actor AppiumSessionManager: AutomationSessionManaging {
                 "appium:wdaLocalPort": Int(automationPort),
                 "appium:mjpegServerPort": Int(secondaryPort),
                 "appium:newCommandTimeout": 120,
+                "appium:showXcodeLog": true,
             ]
             if let appleSigning {
                 capabilities["appium:xcodeOrgId"] = appleSigning.teamIdentifier
@@ -829,7 +986,8 @@ public struct AppiumClient: Sendable {
         let response = try await http.send(method: method, url: url, body: bodyData)
         guard (200..<300).contains(response.statusCode) else {
             throw DeviceFleetError.transport(
-                "Appium returned HTTP \(response.statusCode): \(String(decoding: response.data, as: UTF8.self))")
+                "Appium returned HTTP \(response.statusCode): "
+                    + AutomationFailureClassifier.message(fromAppiumResponse: response.data))
         }
         guard !response.data.isEmpty else { return nil }
         let json = try JSONSerialization.jsonObject(with: response.data) as? [String: Any]
@@ -842,18 +1000,22 @@ public struct AppleDeviceAdapter: DeviceAdapting {
     public let runner: any CommandRunning
     public let appium: AppiumClient
     public let xcrunURL: URL
+    public let older: OlderApplePhones?
 
     public init(
         runner: any CommandRunning = ProcessCommandRunner(),
         appium: AppiumClient,
-        xcrunURL: URL = URL(fileURLWithPath: "/usr/bin/xcrun")
+        xcrunURL: URL = URL(fileURLWithPath: "/usr/bin/xcrun"),
+        older: OlderApplePhones? = nil
     ) {
+        self.older = older
         self.runner = runner
         self.appium = appium
         self.xcrunURL = xcrunURL
     }
 
     public func execute(_ command: DeviceCommand, on device: FleetDevice) async throws -> DeviceCommandOutput {
+        if device.isOlderApple, let older { return try await older.execute(command, on: device) }
         if let invocation = try Self.commandInvocation(for: command, device: device, xcrunURL: xcrunURL) {
             if case let .screenshot(path) = command {
                 try FileManager.default.createDirectory(

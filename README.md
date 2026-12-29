@@ -13,27 +13,28 @@ Fleet coordinates actions across iPhones, iPads and Android devices from the Mac
 
 ## Features
 
-- See which devices are online, in use or waiting for attention.
+- See which devices are here and which are away, each with one short line about how it's doing.
+- Set a device up with a checklist that shows only the next step and moves on when it sees the step done.
+- Create your own one-click actions that open an app on a chosen device.
 - Select multiple devices, open the same URL on each and check individual results.
 - Use the menu, command-line client or MCP bridge with the same device reservations.
 
 ## Run it yourself
 
-Use macOS 26 or later and Xcode 26 or later. Keep the matching `BarKit` and `Fleet` folders side by side. Run these commands inside `Fleet`.
+Use macOS 26 or later and Xcode 26 or later. Swift Package Manager fetches [BarKit](https://github.com/danodoesdesign/BarKit) the first time you build. Run these commands inside `Fleet`.
 
 ```sh
 sh scripts/build-local.sh
 open build/Fleet.app
 ```
 
-Use Add device to enrol a test device. Apple devices use Xcode tools. Android needs platform-tools and USB debugging or wireless pairing. Local Network access enables wireless discovery. Automation requires Appium and a matching driver. Physical iOS automation also needs WebDriverAgent signing.
+Use Add device to enrol a test device. Apple devices use Xcode tools. iPhones and iPads from before iOS 17 also need `libimobiledevice` and `ideviceinstaller` from Homebrew. Android needs platform-tools and USB debugging or wireless pairing. Local Network access enables wireless discovery. Automation requires Appium and a matching driver. Physical iOS automation also needs WebDriverAgent signing.
 
 ## Local development
 
-Open `Package.swift` in Xcode or use Swift 6.2 or later. The build checks [the BarKit hashes](scripts/BarKit.sha256) and bundles `DeviceFleetCLI` and `DeviceFleetMCP` in `Contents/Helpers`. These tests use simulated devices.
+Open `Package.swift` in Xcode or use Swift 6.2 or later. `Package.resolved` pins the BarKit version. The local build bundles `DeviceFleetCLI` and `DeviceFleetMCP` in `Contents/Helpers`. These tests use simulated devices.
 
 ```sh
-sh scripts/check-barkit.sh
 swift build
-swift test --filter 'urlValidation|cliParsesEveryCommandSurface|urlTargetsEveryEligibleSelectedDevice'
+swift test
 ```

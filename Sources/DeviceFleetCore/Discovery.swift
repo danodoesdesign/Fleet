@@ -2,18 +2,29 @@ import Foundation
 
 public protocol DeviceDiscovering: Sendable {
     func discover() async throws -> [FleetDevice]
+    /// Looks for one platform only, so watching an iPhone never disturbs an
+    /// Android phone. `nil` means this source can't narrow its search.
+    func discover(only platform: DevicePlatform) async throws -> [FleetDevice]?
+}
+
+public extension DeviceDiscovering {
+    func discover(only platform: DevicePlatform) async throws -> [FleetDevice]? { nil }
 }
 
 public struct AppleDeviceDiscovery: DeviceDiscovering {
     public let runner: any CommandRunning
     public let xcrunURL: URL
     public let temporaryDirectory: URL
+    /// Finds the ones too old for devicectl.
+    public let older: OlderApplePhones?
 
     public init(
         runner: any CommandRunning = ProcessCommandRunner(),
         xcrunURL: URL = URL(fileURLWithPath: "/usr/bin/xcrun"),
-        temporaryDirectory: URL = FileManager.default.temporaryDirectory
+        temporaryDirectory: URL = FileManager.default.temporaryDirectory,
+        older: OlderApplePhones? = nil
     ) {
+        self.older = older
         self.runner = runner
         self.xcrunURL = xcrunURL
         self.temporaryDirectory = temporaryDirectory
@@ -35,7 +46,13 @@ public struct AppleDeviceDiscovery: DeviceDiscovering {
             throw DeviceFleetError.invalidDiscoveryData(
                 "devicectl did not produce readable JSON: \(error.localizedDescription)")
         }
-        return try Self.parse(data, observedAt: Date())
+        let current = try Self.parse(data, observedAt: Date())
+        guard let older else { return current }
+        return current + (await older.discover(leavingOut: Set(current.map(\.nativeIdentifier))))
+    }
+
+    public func discover(only platform: DevicePlatform) async throws -> [FleetDevice]? {
+        platform == .apple ? try await discover() : []
     }
 
     public static func parse(_ data: Data, observedAt: Date = Date()) throws -> [FleetDevice] {
@@ -56,7 +73,9 @@ public struct AppleDeviceDiscovery: DeviceDiscovering {
         return entries.compactMap { entry in
             guard
                 let hardware = entry["hardwareProperties"] as? [String: Any],
-                hardware["reality"] as? String == "physical",
+                // A device that hasn't been unlocked for a while leaves out most
+                // of its details, this one included. Simulators always say so.
+                hardware["reality"] as? String ?? "physical" == "physical",
                 let deviceType = hardware["deviceType"] as? String,
                 deviceType == "iPhone" || deviceType == "iPad",
                 let udid = hardware["udid"] as? String,
@@ -65,8 +84,10 @@ public struct AppleDeviceDiscovery: DeviceDiscovering {
 
             let properties = entry["deviceProperties"] as? [String: Any] ?? [:]
             let connection = entry["connectionProperties"] as? [String: Any] ?? [:]
+            guard connection["transportType"] as? String != "sameMachine" else { return nil }
+            // Some devices only give their name as "iPhone". Its model says more.
             let name =
-                (properties["name"] as? String)?.nonEmpty
+                (properties["name"] as? String).flatMap { $0 == deviceType ? nil : $0.nonEmpty }
                 ?? (hardware["marketingName"] as? String)?.nonEmpty
                 ?? deviceType
             let model =
@@ -81,8 +102,8 @@ public struct AppleDeviceDiscovery: DeviceDiscovering {
             default: connections = []
             }
             let paired = connection["pairingState"] as? String == "paired"
-            let developerMode = properties["developerModeStatus"] as? String == "enabled"
-            let lastConnection = ISO8601DateFormatter().date(from: connection["lastConnectionDate"] as? String ?? "")
+            let developerMode = (properties["developerModeStatus"] as? String).map { $0 == "enabled" }
+            let lastConnection = (connection["lastConnectionDate"] as? String).flatMap(Self.date)
             let architectures = Set(
                 (hardware["supportedCPUTypes"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
             )
@@ -101,14 +122,22 @@ public struct AppleDeviceDiscovery: DeviceDiscovering {
                 lastSeen: connections.isEmpty ? nil : observedAt,
                 lastConnection: lastConnection,
                 isPaired: paired,
-                isDeveloperModeEnabled: developerMode,
+                isDeveloperModeEnabled: developerMode ?? false,
                 isAutomationReady: false,
-                isEnrolled: false
+                isEnrolled: false,
+                liveState: DeviceLiveState(
+                    checkedAt: observedAt, isHere: !connections.isEmpty, isDeveloperModeOn: developerMode)
             )
             device.recomputeReadiness()
             return device
         }
         .sorted { lhs, rhs in lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending }
+    }
+
+    /// devicectl writes fractions of a second, which the plain format refuses.
+    private static func date(_ text: String) -> Date? {
+        (try? Date(text, strategy: Date.ISO8601FormatStyle(includingFractionalSeconds: true)))
+            ?? (try? Date(text, strategy: .iso8601))
     }
 }
 
@@ -165,6 +194,10 @@ public struct AndroidDeviceDiscovery: DeviceDiscovering {
     public init(runner: any CommandRunning = ProcessCommandRunner(), adbURL: URL) {
         self.runner = runner
         self.adbURL = adbURL
+    }
+
+    public func discover(only platform: DevicePlatform) async throws -> [FleetDevice]? {
+        platform == .android ? try await discover() : []
     }
 
     public func discover() async throws -> [FleetDevice] {
@@ -358,7 +391,10 @@ private extension FleetDevice {
             isPaired: isPaired,
             isDeveloperModeEnabled: isDeveloperModeEnabled,
             isAutomationReady: isAutomationReady,
-            isEnrolled: isEnrolled
+            isEnrolled: isEnrolled,
+            automationIssue: automationIssue,
+            liveState: liveState,
+            activeOwner: activeOwner
         )
     }
 }
@@ -388,6 +424,15 @@ public struct CompositeDeviceDiscovery: DeviceDiscovering {
         return Dictionary(discovered.map { ($0.id, $0) }, uniquingKeysWith: Self.merge)
             .values
             .sorted { lhs, rhs in lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending }
+    }
+
+    public func discover(only platform: DevicePlatform) async throws -> [FleetDevice]? {
+        var found: [FleetDevice] = []
+        for source in sources {
+            guard let devices = try await source.discover(only: platform) else { return nil }
+            found += devices
+        }
+        return found
     }
 
     private static func merge(_ lhs: FleetDevice, _ rhs: FleetDevice) -> FleetDevice {

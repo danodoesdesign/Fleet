@@ -31,6 +31,13 @@ public enum CLIParser {
 
         Commands:
           list
+          checklist    --device DEVICE                       What the device needs next
+          apps         --device DEVICE [--search TEXT]       Apps that can be opened on it
+          actions      [--device DEVICE]                     Saved one-click actions
+          add-action   --device DEVICE --app-id ID [--name NAME]
+          remove-action --action NAME|UUID [--device DEVICE]
+          run-action   --action NAME|UUID [--device DEVICE] --owner OWNER [--session UUID]
+          wait         --job ID [--timeout SECONDS]          Until the job ends or a device asks for something
           rename       --device ID --name NAME
           reset-name   --device ID
           set-volume   --target ID|GROUP --owner OWNER --percent NUMBER
@@ -60,8 +67,9 @@ public enum CLIParser {
           job-status   --job ID
           cancel       --job ID
 
+        DEVICE and ID accept a short name such as "duo" when only one device matches, or a stable ID.
         Groups: all-devices, all-phones, all-apple, all-android
-        Directions: up, down, left, right
+        Directions: up, down, left, right (the way the finger moves, so up shows what is further down)
         """
 
     public static func parse(arguments originalArguments: [String]) throws -> CLIInvocation {
@@ -141,6 +149,33 @@ public enum CLIParser {
         case "job-status":
             try rejectUnknown(options, allowed: ["--job"])
             return .jobStatus(jobID: try uuid("--job", in: options))
+        case "wait":
+            try rejectUnknown(options, allowed: ["--job", "--timeout"])
+            return .waitForJob(
+                jobID: try uuid("--job", in: options),
+                timeoutSeconds: try positiveNumber("--timeout", in: options, default: 600))
+        case "checklist":
+            try rejectUnknown(options, allowed: ["--device"])
+            return .checklist(device: try required("--device", in: options))
+        case "apps":
+            try rejectUnknown(options, allowed: ["--device", "--search"])
+            return .apps(device: try required("--device", in: options), search: options["--search"])
+        case "actions":
+            try rejectUnknown(options, allowed: ["--device"])
+            return .actions(device: options["--device"])
+        case "add-action":
+            try rejectUnknown(options, allowed: ["--device", "--app-id", "--name"])
+            return .addAction(
+                device: try required("--device", in: options), applicationID: try required("--app-id", in: options),
+                name: options["--name"])
+        case "remove-action":
+            try rejectUnknown(options, allowed: ["--action", "--device"])
+            return .removeAction(action: try required("--action", in: options), device: options["--device"])
+        case "run-action":
+            try rejectUnknown(options, allowed: ["--action", "--device", "--owner", "--session"])
+            return .runAction(
+                action: try required("--action", in: options), device: options["--device"],
+                owner: try required("--owner", in: options), sessionID: try optionalUUID("--session", in: options))
         case "cancel":
             try rejectUnknown(options, allowed: ["--job"])
             return .cancel(jobID: try uuid("--job", in: options))

@@ -13,7 +13,7 @@ let package = Package(
         .executable(name: "DeviceFleetMCP", targets: ["DeviceFleetMCP"]),
     ],
     dependencies: [
-        .package(name: "barkit", path: "../BarKit")
+        .package(url: "https://github.com/danodoesdesign/BarKit.git", .upToNextMinor(from: "0.2.0"))
     ],
     targets: [
         // The device or domain: detection, protocol, state. No SwiftUI.

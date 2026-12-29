@@ -25,6 +25,8 @@ import Testing
                 "screenshot", "set_volume", "set_brightness", "adjust_volume", "adjust_brightness", "rename_device",
                 "reset_device_name",
                 "tap", "type", "scroll", "lock", "unlock", "restart", "shutdown", "job_status", "cancel_job",
+                "setup_checklist", "list_apps", "list_actions", "add_action", "remove_action", "run_action",
+                "wait_for_job",
             ])
     )
     let openURL = try #require(definitions.first { $0.objectValue?["name"] == .string("open_url") })

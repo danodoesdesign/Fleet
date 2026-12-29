@@ -216,6 +216,12 @@ public enum FleetValidation {
 
     public static func validate(_ command: DeviceCommand, for device: FleetDevice) throws {
         guard device.capabilities.contains(command.capability) else {
+            if device.isOlderApple {
+                switch command {
+                case .launchApp, .screenshot: throw DeviceFleetError.macFault(.developerFilesMissing, detail: nil)
+                default: throw DeviceFleetError.tooOld(device.tooOldReason)
+                }
+            }
             throw DeviceFleetError.unsupportedCapability(command.capability, device: device.id)
         }
         guard device.isReachable else {

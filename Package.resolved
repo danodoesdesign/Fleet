@@ -1,0 +1,15 @@
+{
+  "originHash" : "cb38246d874645b0dd3dfd9f0d6e9b31bfdf922418fb751db45eb293316f38cc",
+  "pins" : [
+    {
+      "identity" : "barkit",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/danodoesdesign/BarKit.git",
+      "state" : {
+        "revision" : "1100e5f3248fda43339ae46abc4f907f3a720c81",
+        "version" : "0.2.0"
+      }
+    }
+  ],
+  "version" : 3
+}

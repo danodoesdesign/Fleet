@@ -2,7 +2,6 @@
 # Build a local development bundle without installing or launching it.
 set -eu
 cd "$(dirname "$0")/.."
-sh scripts/check-barkit.sh
 build_product() {
     swift build --disable-automatic-resolution --product "$1"
 }

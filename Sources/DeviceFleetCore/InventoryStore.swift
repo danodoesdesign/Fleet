@@ -20,11 +20,21 @@ public actor DeviceInventoryStore {
     }
 
     @discardableResult
-    public func reconcile(discovered: [FleetDevice], at date: Date = Date()) throws -> [FleetDevice] {
+    public func reconcile(
+        discovered: [FleetDevice], only platform: DevicePlatform? = nil, at date: Date = Date()
+    ) throws -> [FleetDevice] {
         try loadIfNeeded()
 
         let observedIDs = Set(discovered.map(\.id))
-        for id in records.keys where !observedIDs.contains(id) {
+        // This Mac lists every Apple device it's paired with, near or far, so one
+        // that's missing from a list that worked has to be paired again.
+        let hasAppleList = discovered.contains { $0.platform == .apple && !$0.isOlderApple }
+        for (id, record) in records where !observedIDs.contains(id) && (platform ?? record.platform) == record.platform
+        {
+            // Older phones are only ever listed while they're here.
+            if record.platform == .apple, !record.isOlderApple, hasAppleList { records[id]?.isPaired = false }
+            records[id]?.liveState?.isHere = false
+            records[id]?.liveState?.prompt = nil
             records[id]?.connections = []
             records[id]?.readiness = .offline
             records[id]?.statusDetail = "Last seen previously"
@@ -33,19 +43,16 @@ public actor DeviceInventoryStore {
         for var incoming in discovered {
             incoming.discoveredName = incoming.name
             if let existing = records[incoming.id] {
+                incoming.keepWhatItLeftOut(from: existing, at: date)
                 incoming.isEnrolled = existing.isEnrolled
                 incoming.isAutomationReady = existing.isAutomationReady && incoming.isReachable
-                incoming.capabilities.formUnion(existing.capabilities)
+                // An older phone's depend on which of Apple's files this Mac has today.
+                if !incoming.isOlderApple { incoming.capabilities.formUnion(existing.capabilities) }
                 incoming.lastSeen = incoming.isReachable ? date : existing.lastSeen
                 incoming.lastConnection = incoming.lastConnection ?? existing.lastConnection
                 incoming.customName = existing.customName
                 if let customName = existing.customName { incoming.name = customName }
-                if !incoming.isAutomationReady,
-                    let failure = existing.recordedAutomationFailure
-                {
-                    incoming.readiness = .needsAttention
-                    incoming.statusDetail = failure
-                }
+                incoming.automationIssue = incoming.isAutomationReady ? nil : existing.automationIssue
             } else if incoming.isReachable {
                 incoming.lastSeen = date
             }
@@ -123,7 +130,15 @@ public actor DeviceInventoryStore {
             // Appium sessions and their helper processes belong to one app
             // process. A persisted readiness bit can never prove that
             // automation survived a coordinator restart.
-            if invalidateAutomationReadiness { device.isAutomationReady = false }
+            if invalidateAutomationReadiness {
+                device.isAutomationReady = false
+                // Neither a failure nor a lock state says anything about now.
+                device.automationIssue = nil
+                device.activeOwner = nil
+                device.liveState = device.liveState.map {
+                    DeviceLiveState(checkedAt: $0.checkedAt, isHere: false, isDeveloperModeOn: $0.isDeveloperModeOn)
+                }
+            }
             device.recomputeReadiness()
 
             if let existing = result[canonicalID] {
@@ -245,7 +260,9 @@ public actor DeviceInventoryStore {
             isAutomationReady: invalidateAutomationReadiness
                 ? false
                 : preferred.isAutomationReady || duplicate.isAutomationReady,
-            isEnrolled: preferred.isEnrolled || duplicate.isEnrolled
+            isEnrolled: preferred.isEnrolled || duplicate.isEnrolled,
+            automationIssue: latest.automationIssue ?? older.automationIssue,
+            liveState: latest.liveState ?? older.liveState
         )
         merged.recomputeReadiness()
         return merged
@@ -292,6 +309,37 @@ public actor DeviceInventoryStore {
 }
 
 private extension FleetDevice {
+    /// How long an answer from the device itself outranks a list that says it's away.
+    static let recentAnswer: TimeInterval = 45
+
+    mutating func keepWhatItLeftOut(from existing: FleetDevice, at date: Date) {
+        guard platform == .apple else {
+            liveState = existing.liveState
+            return
+        }
+        let reportedMode = liveState?.isDeveloperModeOn
+        if reportedMode == nil {
+            // A partial record: the name and system version are real, the rest is missing.
+            isDeveloperModeEnabled = existing.isDeveloperModeEnabled
+            if !existing.model.isEmpty { model = existing.model }
+            osVersion = osVersion ?? existing.osVersion
+        }
+        architectures.formUnion(existing.architectures)
+        guard var state = existing.liveState else { return }
+        if connections.isEmpty, state.isHere, date.timeIntervalSince(state.checkedAt) < Self.recentAnswer {
+            connections = existing.connections
+        }
+        state.isDeveloperModeOn = reportedMode ?? state.isDeveloperModeOn
+        if reportedMode != nil { state.hidesDetailsUntilUnlocked = false }
+        if connections.isEmpty {
+            state.isHere = false
+            state.isLocked = nil
+            state.prompt = nil
+            state.hidesDetailsUntilUnlocked = false
+        }
+        liveState = state
+    }
+
     func replacingID(_ id: DeviceID) -> FleetDevice {
         FleetDevice(
             id: id,
@@ -314,7 +362,10 @@ private extension FleetDevice {
             isPaired: isPaired,
             isDeveloperModeEnabled: isDeveloperModeEnabled,
             isAutomationReady: isAutomationReady,
-            isEnrolled: isEnrolled
+            isEnrolled: isEnrolled,
+            automationIssue: automationIssue,
+            liveState: liveState,
+            activeOwner: activeOwner
         )
     }
 }

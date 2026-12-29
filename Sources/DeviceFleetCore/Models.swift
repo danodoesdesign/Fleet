@@ -88,6 +88,12 @@ public struct FleetDevice: Codable, Equatable, Identifiable, Sendable {
     public var isDeveloperModeEnabled: Bool
     public var isAutomationReady: Bool
     public var isEnrolled: Bool
+    /// Why full control last failed. Optional, like the rest below, so older
+    /// inventories and older command-line tools keep working.
+    public var automationIssue: AutomationIssue?
+    public var liveState: DeviceLiveState?
+    /// Who is using or has reserved the device right now. Never saved.
+    public var activeOwner: String?
 
     public init(
         id: DeviceID,
@@ -110,7 +116,10 @@ public struct FleetDevice: Codable, Equatable, Identifiable, Sendable {
         isPaired: Bool = false,
         isDeveloperModeEnabled: Bool = false,
         isAutomationReady: Bool = false,
-        isEnrolled: Bool = false
+        isEnrolled: Bool = false,
+        automationIssue: AutomationIssue? = nil,
+        liveState: DeviceLiveState? = nil,
+        activeOwner: String? = nil
     ) {
         self.id = id
         self.nativeIdentifier = nativeIdentifier
@@ -133,6 +142,9 @@ public struct FleetDevice: Codable, Equatable, Identifiable, Sendable {
         self.isDeveloperModeEnabled = isDeveloperModeEnabled
         self.isAutomationReady = isAutomationReady
         self.isEnrolled = isEnrolled
+        self.automationIssue = automationIssue
+        self.liveState = liveState
+        self.activeOwner = activeOwner
     }
 
     public var isReachable: Bool { !connections.isEmpty }
@@ -144,6 +156,9 @@ public struct FleetDevice: Codable, Equatable, Identifiable, Sendable {
         } else if !isPaired {
             readiness = .needsAttention
             statusDetail = "Pair this device with the Mac"
+        } else if platform == .apple, setupStage == .locked {
+            readiness = .needsAttention
+            statusDetail = "Unlock it to connect"
         } else if !isDeveloperModeEnabled {
             readiness = .needsAttention
             statusDetail = "Enable Developer Mode"
@@ -151,26 +166,16 @@ public struct FleetDevice: Codable, Equatable, Identifiable, Sendable {
             readiness = .needsAttention
             statusDetail = "Complete device setup"
         } else if !isAutomationReady {
-            if recordedAutomationFailure != nil {
-                readiness = .needsAttention
-            } else {
-                readiness = .online
-                statusDetail = "Connected; automation is off"
-            }
+            // Opening apps, links, and screenshots still works without full
+            // control, so a failure there doesn't take the device away.
+            readiness = .online
+            statusDetail =
+                automationIssue.map { "Connected; full control isn’t working: \($0.summary)" }
+                ?? "Connected; automation is off"
         } else {
             readiness = .ready
             statusDetail = nil
         }
-    }
-
-    var recordedAutomationFailure: String? {
-        guard let statusDetail else { return nil }
-        if statusDetail.hasPrefix("Automation failed:")
-            || statusDetail == "Automation session is no longer responding"
-        {
-            return statusDetail
-        }
-        return nil
     }
 
     public static func baselineCapabilities(for platform: DevicePlatform) -> Set<DeviceCapability> {
@@ -334,6 +339,12 @@ public enum DeviceFleetError: Error, Codable, Equatable, LocalizedError, Sendabl
     case jobNotFound(UUID)
     case appiumSessionUnavailable(DeviceID)
     case transport(String)
+    /// Something is wrong on this Mac, not on the device.
+    case macFault(MacFault, detail: String?)
+    /// Only the person holding the device can do the next thing.
+    case deviceNeeds(DeviceNeed, device: String, detail: String?)
+    /// This version of iOS can't do it, whatever anyone fixes.
+    case tooOld(String)
     case cancelled
 
     public var code: String {
@@ -350,6 +361,9 @@ public enum DeviceFleetError: Error, Codable, Equatable, LocalizedError, Sendabl
         case .jobNotFound: "job_not_found"
         case .appiumSessionUnavailable: "automation_unavailable"
         case .transport: "transport_error"
+        case let .macFault(fault, _): fault.rawValue
+        case let .deviceNeeds(need, _, _): need.rawValue
+        case .tooOld: "too_old"
         case .cancelled: "cancelled"
         }
     }
@@ -359,7 +373,7 @@ public enum DeviceFleetError: Error, Codable, Equatable, LocalizedError, Sendabl
         case let .commandFailed(executable, exitCode, message):
             "\(executable) failed (\(exitCode)): \(message)"
         case let .invalidDiscoveryData(message), let .invalidDevice(message), let .invalidURL(message),
-            let .invalidArtifact(message), let .transport(message):
+            let .invalidArtifact(message), let .transport(message), let .tooOld(message):
             message
         case let .unsupportedCapability(capability, device):
             "\(device.rawValue) does not support \(capability.rawValue)"
@@ -373,8 +387,17 @@ public enum DeviceFleetError: Error, Codable, Equatable, LocalizedError, Sendabl
             "Job \(id.uuidString) was not found"
         case let .appiumSessionUnavailable(device):
             "No Appium session is registered for \(device.rawValue)"
+        case let .macFault(fault, detail):
+            Self.joined(fault.summary, detail)
+        case let .deviceNeeds(need, device, detail):
+            Self.joined(need.summary(deviceName: device), detail)
         case .cancelled:
             "The operation was cancelled"
         }
+    }
+
+    private static func joined(_ summary: String, _ detail: String?) -> String {
+        guard let detail, !detail.isEmpty else { return summary }
+        return "\(summary) The error was: \(detail)"
     }
 }

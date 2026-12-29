@@ -138,3 +138,25 @@ actor RecordingExecutor: AgentCommandExecuting {
         return result
     }
 }
+
+@Test func cliParsesSetupAppsActionsAndWaiting() throws {
+    let job = UUID()
+    let cases: [([String], AgentCommand)] = [
+        (["checklist", "--device", "duo"], .checklist(device: "duo")),
+        (["apps", "--device", "duo", "--search", "bat"], .apps(device: "duo", search: "bat")),
+        (["actions"], .actions(device: nil)),
+        (
+            ["add-action", "--device", "duo", "--app-id", "a.b"],
+            .addAction(device: "duo", applicationID: "a.b", name: nil)
+        ),
+        (
+            ["run-action", "--action", "Maps", "--device", "duo", "--owner", "me"],
+            .runAction(action: "Maps", device: "duo", owner: "me", sessionID: nil)
+        ),
+        (["remove-action", "--action", "Maps"], .removeAction(action: "Maps", device: nil)),
+        (["wait", "--job", job.uuidString], .waitForJob(jobID: job, timeoutSeconds: 600)),
+    ]
+    for (arguments, expected) in cases {
+        #expect(try CLIParser.parse(arguments: arguments).command == expected)
+    }
+}

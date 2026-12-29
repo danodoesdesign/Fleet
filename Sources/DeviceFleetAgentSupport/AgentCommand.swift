@@ -11,6 +11,14 @@ public enum AgentCommand: Sendable, Equatable {
     case action(AgentActionRequest)
     case jobStatus(jobID: UUID)
     case cancel(jobID: UUID)
+    /// Polls a job until it finishes, a device asks for something, or time runs out.
+    case waitForJob(jobID: UUID, timeoutSeconds: Double)
+    case checklist(device: String)
+    case apps(device: String, search: String?)
+    case actions(device: String?)
+    case addAction(device: String, applicationID: String, name: String?)
+    case removeAction(action: String, device: String?)
+    case runAction(action: String, device: String?, owner: String, sessionID: UUID?)
 }
 
 public struct AgentActionRequest: Sendable, Equatable {
