@@ -330,7 +330,9 @@ public actor DeviceFleetCoordinator {
             throw DeviceFleetError.invalidDevice("Device \(deviceID.rawValue) was not found")
         }
         if interactions[deviceID] == nil {
-            if let found = try? await discovery.discover(only: device.platform), !found.isEmpty {
+            // An empty list is an answer: the last one has gone. A search that
+            // failed, or can't look for one platform, says nothing.
+            if let found = try? await discovery.discover(only: device.platform) {
                 _ = try await inventory.reconcile(discovered: found, only: device.platform)
             }
             await checkState(of: deviceID)

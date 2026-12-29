@@ -98,7 +98,7 @@ public extension DeviceFleetCoordinator {
                 try cancelJob(id: id)
                 return .job(try job(id: id))
             case let .setupChecklist(deviceID):
-                return .checklist(try await setupChecklist(deviceID: deviceID))
+                return .checklist(try await continueSetup(deviceID: deviceID))
             case let .installedApps(deviceID, readingNames):
                 return .apps(try await installedApps(deviceID: deviceID, readingNames: readingNames))
             case let .listActions(deviceID):

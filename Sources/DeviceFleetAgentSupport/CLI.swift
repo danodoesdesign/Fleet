@@ -31,7 +31,7 @@ public enum CLIParser {
 
         Commands:
           list
-          checklist    --device DEVICE                       What the device needs next
+          checklist    --device DEVICE                       What the device needs next. Adds it once it's ready
           apps         --device DEVICE [--search TEXT]       Apps that can be opened on it
           actions      [--device DEVICE]                     Saved one-click actions
           add-action   --device DEVICE --app-id ID [--name NAME]
