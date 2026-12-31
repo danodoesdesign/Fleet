@@ -2,7 +2,7 @@
   <a href="docs/hero.gif">
     <picture>
       <source media="(prefers-reduced-motion: no-preference)" srcset="docs/hero.gif">
-      <img src="docs/hero.png" width="100%" alt="Fleet starts opening the same URL on a simulated iPad Pro and iPhone 14 Pro. Both devices change from Connected to In use.">
+      <img src="docs/hero.png" width="100%" alt="Fleet lists an iPad Pro above an iPhone 14 Pro. Both change from Ready to Working as Fleet opens a URL in the simulation.">
     </picture>
   </a>
 </p>
